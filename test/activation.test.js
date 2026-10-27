@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const Module = require("node:module");
-const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 
@@ -287,7 +287,7 @@ test("opening a session launches the editor terminal on the exact file", async (
 	assert.deepEqual(state.terminals[0].shellArgs, ["--session", "/tmp/session.jsonl"]);
 	assert.equal(state.terminals[0].shellPath, fakeBinary);
 	assert.equal(state.terminals[0].location, 2);
-	assert.equal(state.terminals[0].name, "Pi: labelled");
+	assert.equal(state.terminals[0].name, undefined, "the title must stay owned by pi, not locked by the extension");
 	assert.equal(state.terminals[0].cwd, workspacePath);
 	assert.deepEqual(state.errors, []);
 });
@@ -482,7 +482,7 @@ test("install normalizes the pasted command and targets the group's scope", asyn
 
 	const argvFile = join(root, "argv.txt");
 	const fakeBinary = join(root, "pi");
-	writeFileSync(fakeBinary, '#!/bin/sh\nprintf "%s\\n" "$@" > "$PI_TEST_ARGV"\nexit 0\n', { mode: 0o755 });
+	writeFileSync(fakeBinary, '#!/bin/sh\nprintf "%s\\n" "$@" > "$PI_TEST_ARGV"\npwd >> "$PI_TEST_ARGV"\nexit 0\n', { mode: 0o755 });
 
 	const previousArgv = process.env.PI_TEST_ARGV;
 	process.env.PI_TEST_ARGV = argvFile;
@@ -505,9 +505,33 @@ test("install normalizes the pasted command and targets the group's scope", asyn
 	await state.commands.get("pi.extension.install")(groups[0]);
 
 	const argv = readFileSync(argvFile, "utf8").trim().split("\n");
-	assert.deepEqual(argv, ["install", "npm:pi-token-speed", "-l"]);
+	assert.deepEqual(argv.slice(0, 3), ["install", "npm:pi-token-speed", "-l"]);
+	assert.equal(argv[3], realpathSync(workspacePath), "pi must run inside the workspace folder, or project paths resolve against /");
 	assert.deepEqual(state.messages, ["Installed npm:pi-token-speed."]);
 	assert.deepEqual(state.errors, []);
+});
+
+test("workspace-scoped package changes are refused without a folder", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = {
+		workspaceFolders: [],
+		executablePath: "/fake/pi",
+		inputBox: "pi-token-speed",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	extension.activate({ subscriptions: [] });
+
+	const provider = state.views[1].options.treeDataProvider;
+	const groups = await provider.getChildren();
+	await state.commands.get("pi.extension.install")(groups[0]);
+
+	assert.equal(state.terminals.length, 0);
+	assert.equal(state.messages.length, 0);
+	assert.equal(state.errors.length, 1);
+	assert.match(state.errors[0], /Open a folder/);
 });
 
 test("a burst of session writes collapses into one refresh", async (t) => {

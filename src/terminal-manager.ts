@@ -25,8 +25,9 @@ export class SessionTerminalManager implements vscode.Disposable {
 
 	async open(input: OpenSessionInput): Promise<void> {
 		const executable = await this.resolver.resolve(configuredExecutablePath());
+		// No `name`: VS Code only listens to the shell's title sequence when the
+		// extension leaves the title alone, and pi sets it to the session name.
 		const terminal = vscode.window.createTerminal({
-			name: `Pi: ${input.label}`,
 			shellPath: executable,
 			shellArgs: sessionArgs(input.sessionFile),
 			cwd: input.cwd,

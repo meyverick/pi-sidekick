@@ -36,7 +36,13 @@ export function activate(context: vscode.ExtensionContext): void {
 	const sessionsView = vscode.window.createTreeView("pi.sessionsView", { treeDataProvider: sessions });
 	const extensionsView = vscode.window.createTreeView("pi.extensionsView", { treeDataProvider: extensions });
 
-	const packageDeps = { resolver, terminals, provider: extensions, configuredPath: configuredExecutablePath };
+	const packageDeps = {
+		resolver,
+		terminals,
+		provider: extensions,
+		configuredPath: configuredExecutablePath,
+		workspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+	};
 	const renameDeps = { terminals, provider: sessions };
 
 	context.subscriptions.push(

@@ -60,9 +60,16 @@ export interface PackageActionDeps {
 	terminals: SessionTerminalManager;
 	provider: ExtensionsTreeProvider;
 	configuredPath: () => string;
+	/** pi resolves project-scoped packages relative to its working directory. */
+	workspaceRoot: () => string | undefined;
 }
 
-async function withExecutable(deps: PackageActionDeps, run: (executable: string) => Promise<void>): Promise<void> {
+async function withExecutable(deps: PackageActionDeps, scope: PiScope, run: (executable: string) => Promise<void>): Promise<void> {
+	if (scope === "workspace" && !deps.workspaceRoot()) {
+		void vscode.window.showErrorMessage("Open a folder before changing workspace-scoped packages.");
+		return;
+	}
+
 	let executable: string;
 	try {
 		executable = await deps.resolver.resolve(deps.configuredPath());
@@ -84,12 +91,12 @@ export function installPackage(group: ScopeGroupItem, deps: PackageActionDeps): 
 		const source = normalizeInstallSource(input ?? "");
 		if (!source) return;
 
-		await withExecutable(deps, async (executable) => {
+		await withExecutable(deps, scope, async (executable) => {
 			await vscode.window.withProgress(
 				{ location: vscode.ProgressLocation.Notification, title: `Installing ${source}…` },
 				async () => {
 					try {
-						await runPi(executable, installArgs(source, scope));
+						await runPi(executable, installArgs(source, scope), deps.workspaceRoot());
 						deps.provider.refresh();
 						deps.terminals.reloadSessions();
 						void vscode.window.showInformationMessage(`Installed ${source}.`);
@@ -104,12 +111,12 @@ export function installPackage(group: ScopeGroupItem, deps: PackageActionDeps): 
 
 export function updatePackage(item: PiPackageItem, deps: PackageActionDeps): Thenable<void> {
 	const source = item.entry.source;
-	return withExecutable(deps, async (executable) => {
+	return withExecutable(deps, item.entry.scope, async (executable) => {
 		await vscode.window.withProgress(
 			{ location: vscode.ProgressLocation.Notification, title: `Updating ${source}…` },
 			async () => {
 				try {
-					await runPi(executable, updateArgs(source));
+					await runPi(executable, updateArgs(source), deps.workspaceRoot());
 					deps.provider.refresh();
 					deps.terminals.reloadSessions();
 					void vscode.window.showInformationMessage(`Updated ${source}.`);
@@ -130,9 +137,9 @@ export async function uninstallPackage(item: PiPackageItem, deps: PackageActionD
 	);
 	if (confirmation !== "Uninstall") return;
 
-	await withExecutable(deps, async (executable) => {
+	await withExecutable(deps, item.entry.scope, async (executable) => {
 		try {
-			await runPi(executable, removeArgs(source, item.entry.scope));
+			await runPi(executable, removeArgs(source, item.entry.scope), deps.workspaceRoot());
 			deps.provider.refresh();
 			deps.terminals.reloadSessions();
 			void vscode.window.showInformationMessage(`Uninstalled ${source}.`);
