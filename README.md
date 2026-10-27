@@ -34,6 +34,22 @@ actionable.
 
 Resolution is cached for the window, so the login-shell probe runs at most once.
 
+## Session lifetime
+
+Closing a tab ends that session's pi process: VS Code disposes the terminal and
+closes its pty, which terminates the process tree pi started. The conversation
+is already on disk, so the session stays in the list and one click resumes it;
+at most the reply that was in flight is lost.
+
+Closing the window or quitting the editor ends every session the same way. With
+VS Code's default `terminal.integrated.persistentSessionReviveProcess`, the
+buffers are restored and the processes recreated — running `pi --session <file>`
+again — when the workspace is reopened. After a plain window reload the
+processes usually survive and reconnect, and the extension re-adopts them.
+
+The extension itself never leaves a process behind: the only children it spawns
+are `pi install`, `pi update` and `pi remove`, which run to completion.
+
 ## Tab titles
 
 A pi session is a Node script, so VS Code's default tab template (`${process}`)

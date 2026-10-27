@@ -113,6 +113,7 @@ function createFakeVscode(state) {
 				};
 			},
 			onDidCloseTerminal: () => ({ dispose: () => {} }),
+			terminals: state.windowTerminals ?? [],
 			createTerminal: (options) => {
 				state.terminals.push(options);
 				return { show: () => {}, sendText: (text) => state.sentText.push(text) };
@@ -561,4 +562,30 @@ test("a burst of session writes collapses into one refresh", async (t) => {
 	assert.equal(refreshes, 0, "refreshes must be deferred, not immediate");
 	await new Promise((resolve) => setTimeout(resolve, 900));
 	assert.equal(refreshes, 1, "eight writes must produce exactly one rebuild");
+});
+
+test("a session restored by a window reload stays guarded", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { sessionsDir } = setup(t, { workspacePath });
+	const sessionFile = join(sessionsDir, "s.jsonl");
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+		inputBox: "should-not-apply",
+		windowTerminals: [
+			{ creationOptions: { shellPath: "/usr/local/bin/pi", shellArgs: ["--session", sessionFile] } },
+			{ creationOptions: { shellArgs: ["-l"] } },
+		],
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	extension.activate({ subscriptions: [] });
+
+	const provider = state.views[0].options.treeDataProvider;
+	const [item] = await provider.getChildren();
+	await state.commands.get("pi.session.rename")(item);
+
+	assert.equal(state.inputBoxes.length, 0, "the reloaded session must still be treated as open");
+	assert.match(state.messages[0], /\/name/);
 });

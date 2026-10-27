@@ -21,6 +21,24 @@ export class SessionTerminalManager implements vscode.Disposable {
 		this.closeListener = vscode.window.onDidCloseTerminal((terminal) => {
 			this.terminals.delete(terminal);
 		});
+		this.adoptExistingTerminals();
+	}
+
+	/**
+	 * Terminals survive a window reload when persistent sessions are enabled, but
+	 * this extension host restarts and loses the map. Rebuild it from the launch
+	 * options VS Code kept, so reloaded sessions are still guarded against rename
+	 * and still receive `/reload`.
+	 */
+	private adoptExistingTerminals(): void {
+		for (const terminal of vscode.window.terminals) {
+			const options = terminal.creationOptions as vscode.TerminalOptions;
+			const args = options?.shellArgs;
+			if (!Array.isArray(args)) continue;
+			const index = args.indexOf("--session");
+			const sessionFile = index === -1 ? undefined : args[index + 1];
+			if (sessionFile) this.terminals.set(terminal, sessionFile);
+		}
 	}
 
 	async open(input: OpenSessionInput): Promise<void> {
