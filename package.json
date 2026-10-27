@@ -106,6 +106,9 @@
           "description": "Path to the pi executable. Leave empty to resolve it from PATH, then from a login shell."
         }
       }
+    },
+    "configurationDefaults": {
+      "terminal.integrated.tabs.title": "${sequence}"
     }
   },
   "scripts": {

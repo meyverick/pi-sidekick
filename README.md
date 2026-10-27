@@ -34,6 +34,23 @@ actionable.
 
 Resolution is cached for the window, so the login-shell probe runs at most once.
 
+## Tab titles
+
+A pi session is a Node script, so VS Code's default tab template (`${process}`)
+labels the tab `node`. The extension therefore ships a default for
+`terminal.integrated.tabs.title` of `${sequence}`, which shows the title the
+process reports. pi reports `π - <session name> - <folder>` and re-reports it
+when the session is renamed, so renaming inside a session updates its tab.
+
+That default applies to every terminal in the window, not only pi's. To restore
+the previous behaviour, set it back in your settings:
+
+```json
+{
+  "terminal.integrated.tabs.title": "${process}"
+}
+```
+
 ## Keyboard shortcuts
 
 VS Code handles some chords before the terminal sees them, which includes pi's
