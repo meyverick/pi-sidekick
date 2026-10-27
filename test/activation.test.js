@@ -247,11 +247,12 @@ test("activate registers the views and commands from the manifest", async (t) =>
 
 	assert.deepEqual(
 		state.views.map((view) => view.id),
-		["pi.sessionsView", "pi.extensionsView"],
+		["pi.sessionsView", "pi.extensionsView", "pi.configView"],
 	);
 	assert.deepEqual(
 		[...state.commands.keys()].sort(),
 		[
+			"pi.config.refresh",
 			"pi.extension.install",
 			"pi.extension.uninstall",
 			"pi.extension.update",
@@ -259,7 +260,7 @@ test("activate registers the views and commands from the manifest", async (t) =>
 			"pi.session.new",
 			"pi.session.open",
 			"pi.session.rename",
-		"pi.updates.refresh",
+			"pi.updates.refresh",
 		],
 	);
 	assert.ok(context.subscriptions.length >= 6, "registrations must be disposable");
@@ -751,4 +752,33 @@ test("pi self-update runs when no session is open", async (t) => {
 	assert.deepEqual(argv, ["update"]);
 	assert.equal(updates.invalidated, 1);
 	assert.match(state.messages[0], /Restart open sessions/);
+});
+
+test("the config view lists the agent folder and expands subfolders", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { agent } = setup(t, { workspacePath });
+	mkdirSync(join(agent, "secrets"));
+	writeFileSync(join(agent, "secrets", "token"), "not read by the view");
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	activateFake(extension);
+
+	const provider = state.views[2].options.treeDataProvider;
+	const entries = await provider.getChildren();
+	const labels = entries.map((entry) => entry.label);
+	assert.ok(labels.includes("settings.json"));
+	assert.ok(labels.includes("secrets"));
+
+	const folder = entries.find((entry) => entry.label === "secrets");
+	assert.equal(folder.collapsibleState, 1, "folders start collapsed");
+	assert.equal(folder.contextValue, "piConfigFolder");
+
+	const children = await provider.getChildren(folder);
+	assert.deepEqual(children.map((child) => child.label), ["token"]);
+	assert.equal(children[0].command.command, "vscode.open");
 });

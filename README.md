@@ -26,6 +26,11 @@ package to update or uninstall it; the extension runs `pi update` and
 in pi's settings (builtin toggles, local resource paths) are listed but not
 actionable.
 
+**Pi Config** lists pi's configuration folder (`~/.pi/agent`, or wherever
+`PI_CODING_AGENT_DIR` points), folders first. Clicking a file opens it in the
+editor. The view reads names only — it never decodes `auth.json` or anything
+under `secrets/`.
+
 ## Settings
 
 | Setting | Default | Meaning |

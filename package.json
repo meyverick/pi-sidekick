@@ -32,6 +32,10 @@
         {
           "id": "pi.extensionsView",
           "name": "Pi Extensions"
+        },
+        {
+          "id": "pi.configView",
+          "name": "Pi Config"
         }
       ]
     },
@@ -74,6 +78,11 @@
         "command": "pi.updates.refresh",
         "title": "Check for Updates",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "pi.config.refresh",
+        "title": "Refresh Pi Config",
+        "icon": "$(refresh)"
       }
     ],
     "menus": {
@@ -96,6 +105,11 @@
         {
           "command": "pi.updates.refresh",
           "when": "view == pi.extensionsView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "pi.config.refresh",
+          "when": "view == pi.configView",
           "group": "navigation@1"
         }
       ],

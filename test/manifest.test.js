@@ -12,6 +12,7 @@ test("the tab title default comes from the process, not the executable name", ()
 test("every contributed command is also listed for a view", () => {
 	const commandIds = manifest.contributes.commands.map((command) => command.command).sort();
 	assert.deepEqual(commandIds, [
+		"pi.config.refresh",
 		"pi.extension.install",
 		"pi.extension.uninstall",
 		"pi.extension.update",
@@ -27,7 +28,7 @@ test("the activity bar exposes both views", () => {
 	assert.equal(manifest.contributes.viewsContainers.activitybar[0].id, "pi-container");
 	assert.deepEqual(
 		manifest.contributes.views["pi-container"].map((view) => view.id),
-		["pi.sessionsView", "pi.extensionsView"],
+		["pi.sessionsView", "pi.extensionsView", "pi.configView"],
 	);
 });
 

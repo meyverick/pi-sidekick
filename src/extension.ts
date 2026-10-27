@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { messageOf } from "./errors";
 import { PiExecutableResolver } from "./pi/executable";
+import { ConfigTreeProvider } from "./config-view";
 import { SessionsTreeProvider, SessionItem, renameSession } from "./sessions-view";
 import {
 	ExtensionsTreeProvider,
@@ -45,9 +46,11 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			workspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
 		});
 	const extensions = new ExtensionsTreeProvider(updates);
+	const config = new ConfigTreeProvider();
 
 	const sessionsView = vscode.window.createTreeView("pi.sessionsView", { treeDataProvider: sessions });
 	const extensionsView = vscode.window.createTreeView("pi.extensionsView", { treeDataProvider: extensions });
+	const configView = vscode.window.createTreeView("pi.configView", { treeDataProvider: config });
 
 	const packageDeps = {
 		resolver,
@@ -67,6 +70,7 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 		updates,
 		sessionsView,
 		extensionsView,
+		configView,
 
 		updates.onDidChange(() => {
 			extensions.refresh();
@@ -85,6 +89,9 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 		}),
 		extensionsView.onDidChangeVisibility((event) => {
 			if (event.visible) extensions.refresh();
+		}),
+		configView.onDidChangeVisibility((event) => {
+			if (event.visible) config.refresh();
 		}),
 
 		vscode.commands.registerCommand("pi.session.new", async () => {
@@ -123,6 +130,7 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			updatePi({ resolver, configuredPath: configuredExecutablePath, updates, terminals }),
 		),
 		vscode.commands.registerCommand("pi.updates.refresh", () => updates.invalidate()),
+		vscode.commands.registerCommand("pi.config.refresh", () => config.refresh()),
 	);
 
 	updates.ensureChecked();
