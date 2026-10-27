@@ -1,0 +1,117 @@
+import * as vscode from "vscode";
+import { getAgentDir, getGlobalSettingsPath, getWorkspaceSettingsPath } from "./pi/paths";
+import { updateArgs, removeArgs } from "./pi/commands";
+import { runPi, type PiExecutableResolver } from "./pi/executable";
+import { listPackages, type PiPackageEntry, type PiScope } from "./pi/settings";
+import type { SessionTerminalManager } from "./terminal-manager";
+
+export class PiPackageItem extends vscode.TreeItem {
+	constructor(readonly entry: PiPackageEntry) {
+		super(entry.source, vscode.TreeItemCollapsibleState.None);
+		this.id = `${entry.scope}:${entry.source}`;
+		this.description = entry.version;
+		this.tooltip = `${entry.source} (${entry.scope})`;
+		this.contextValue = entry.kind === "package" ? "piPackageItem" : "piExtensionEntry";
+		this.iconPath = new vscode.ThemeIcon(entry.kind === "package" ? "package" : "extensions");
+	}
+}
+
+class ScopeGroupItem extends vscode.TreeItem {
+	constructor(readonly scope: PiScope, label: string) {
+		super(label, vscode.TreeItemCollapsibleState.Expanded);
+		this.id = `group:${scope}`;
+		this.contextValue = "piScopeGroup";
+	}
+}
+
+/** Installed pi packages, grouped by the scope they were installed in. */
+export class ExtensionsTreeProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
+	private readonly emitter = new vscode.EventEmitter<void>();
+	readonly onDidChangeTreeData = this.emitter.event;
+
+	refresh(): void {
+		this.emitter.fire();
+	}
+
+	getTreeItem(element: vscode.TreeItem): vscode.TreeItem {
+		return element;
+	}
+
+	async getChildren(element?: vscode.TreeItem): Promise<vscode.TreeItem[]> {
+		if (element === undefined) {
+			return [new ScopeGroupItem("workspace", "Workspace"), new ScopeGroupItem("global", "Global")];
+		}
+		if (!(element instanceof ScopeGroupItem)) return [];
+		return (await this.load()).filter((entry) => entry.scope === element.scope).map((entry) => new PiPackageItem(entry));
+	}
+
+	private async load(): Promise<PiPackageEntry[]> {
+		const folder = vscode.workspace.workspaceFolders?.[0];
+		return listPackages({
+			globalSettings: getGlobalSettingsPath(getAgentDir()),
+			workspaceSettings: folder ? getWorkspaceSettingsPath(folder.uri.fsPath) : undefined,
+		});
+	}
+}
+
+export interface PackageActionDeps {
+	resolver: PiExecutableResolver;
+	terminals: SessionTerminalManager;
+	provider: ExtensionsTreeProvider;
+	configuredPath: () => string;
+}
+
+function messageOf(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+async function withExecutable(deps: PackageActionDeps, run: (executable: string) => Promise<void>): Promise<void> {
+	let executable: string;
+	try {
+		executable = await deps.resolver.resolve(deps.configuredPath());
+	} catch (error) {
+		void vscode.window.showErrorMessage(messageOf(error));
+		return;
+	}
+	await run(executable);
+}
+
+export function updatePackage(item: PiPackageItem, deps: PackageActionDeps): Thenable<void> {
+	const source = item.entry.source;
+	return withExecutable(deps, async (executable) => {
+		await vscode.window.withProgress(
+			{ location: vscode.ProgressLocation.Notification, title: `Updating ${source}…` },
+			async () => {
+				try {
+					await runPi(executable, updateArgs(source));
+					deps.provider.refresh();
+					deps.terminals.reloadSessions();
+					void vscode.window.showInformationMessage(`Updated ${source}.`);
+				} catch (error) {
+					void vscode.window.showErrorMessage(`Update failed: ${messageOf(error)}`);
+				}
+			},
+		);
+	});
+}
+
+export async function uninstallPackage(item: PiPackageItem, deps: PackageActionDeps): Promise<void> {
+	const source = item.entry.source;
+	const confirmation = await vscode.window.showWarningMessage(
+		`Uninstall pi package "${source}"?`,
+		{ modal: true },
+		"Uninstall",
+	);
+	if (confirmation !== "Uninstall") return;
+
+	await withExecutable(deps, async (executable) => {
+		try {
+			await runPi(executable, removeArgs(source, item.entry.scope));
+			deps.provider.refresh();
+			deps.terminals.reloadSessions();
+			void vscode.window.showInformationMessage(`Uninstalled ${source}.`);
+		} catch (error) {
+			void vscode.window.showErrorMessage(`Uninstall failed: ${messageOf(error)}`);
+		}
+	});
+}

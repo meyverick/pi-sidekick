@@ -1,0 +1,192 @@
+import { open, readdir, stat } from "node:fs/promises";
+import { join } from "node:path";
+
+/**
+ * Reads pi session files without loading them. A transcript can be tens of
+ * megabytes; the sidebar only needs the header line, the latest recorded name,
+ * and a preview of the first user message, so reads stay inside two fixed-size
+ * windows.
+ */
+
+const HEAD_BYTES = 256 * 1024;
+const TAIL_BYTES = 64 * 1024;
+const PREVIEW_LENGTH = 120;
+const READ_CONCURRENCY = 16;
+
+export interface SessionSummary {
+	filePath: string;
+	id: string;
+	name?: string;
+	preview?: string;
+	lastActivity: number;
+}
+
+type JsonRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): JsonRecord | undefined {
+	return typeof value === "object" && value !== null ? (value as JsonRecord) : undefined;
+}
+
+function textOf(content: unknown): string | undefined {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return undefined;
+
+	const parts: string[] = [];
+	for (const part of content) {
+		if (typeof part === "string") {
+			parts.push(part);
+			continue;
+		}
+		const record = asRecord(part);
+		if (record && record.type === "text" && typeof record.text === "string") {
+			parts.push(record.text);
+		}
+	}
+	return parts.length > 0 ? parts.join(" ") : undefined;
+}
+
+function userMessageText(message: unknown): string | undefined {
+	const record = asRecord(message);
+	if (!record || record.role !== "user") return undefined;
+	return textOf(record.content);
+}
+
+function toPreview(text: string): string | undefined {
+	const collapsed = text.replace(/\s+/g, " ").trim();
+	if (!collapsed) return undefined;
+	return collapsed.length > PREVIEW_LENGTH ? `${collapsed.slice(0, PREVIEW_LENGTH - 1)}…` : collapsed;
+}
+
+/**
+ * Reads from `position` until the buffer is full or the file ends. Short reads
+ * happen on growing files and on some filesystems.
+ */
+async function readFully(
+	handle: Awaited<ReturnType<typeof open>>,
+	buffer: Buffer,
+	position: number,
+): Promise<Buffer> {
+	let filled = 0;
+	while (filled < buffer.length) {
+		const { bytesRead } = await handle.read(buffer, filled, buffer.length - filled, position + filled);
+		if (bytesRead === 0) break;
+		filled += bytesRead;
+	}
+	return buffer.subarray(0, filled);
+}
+
+/**
+ * A window starting mid-line begins with a fragment. Drop it only when the byte
+ * before the window is not a newline, so a window that starts on a boundary
+ * keeps its first complete line.
+ */
+function alignTail(raw: Buffer): Buffer {
+	if (raw.length === 0) return raw;
+	if (raw[0] === 0x0a) return raw.subarray(1);
+	const newline = raw.indexOf(0x0a, 1);
+	return newline === -1 ? Buffer.alloc(0) : raw.subarray(newline + 1);
+}
+
+interface WindowText {
+	head: string;
+	tail: string;
+}
+
+async function readWindows(filePath: string): Promise<WindowText | undefined> {
+	const handle = await open(filePath, "r");
+	try {
+		const { size } = await handle.stat();
+		if (size <= HEAD_BYTES + TAIL_BYTES) {
+			const buffer = size === 0 ? Buffer.alloc(0) : await readFully(handle, Buffer.allocUnsafe(size), 0);
+			return { head: buffer.toString("utf8"), tail: "" };
+		}
+
+		const head = await readFully(handle, Buffer.allocUnsafe(HEAD_BYTES), 0);
+		const tailStart = size - TAIL_BYTES;
+		const rawTail = await readFully(handle, Buffer.allocUnsafe(TAIL_BYTES + 1), tailStart - 1);
+		return { head: head.toString("utf8"), tail: alignTail(rawTail).toString("utf8") };
+	} finally {
+		await handle.close();
+	}
+}
+
+/** Returns null for files that are not pi sessions or cannot be read. */
+export async function readSessionSummary(filePath: string, lastActivity: number): Promise<SessionSummary | null> {
+	let windows: WindowText | undefined;
+	try {
+		windows = await readWindows(filePath);
+	} catch {
+		return null;
+	}
+	if (!windows) return null;
+
+	let id: string | undefined;
+	let name: string | undefined;
+	let preview: string | undefined;
+
+	for (const text of [windows.head, windows.tail]) {
+		for (const line of text.split("\n")) {
+			if (!line.trim()) continue;
+
+			let entry: JsonRecord | undefined;
+			try {
+				entry = asRecord(JSON.parse(line));
+			} catch {
+				continue;
+			}
+			if (!entry) continue;
+
+			if (id === undefined) {
+				if (entry.type !== "session" || typeof entry.id !== "string") return null;
+				id = entry.id;
+				continue;
+			}
+
+			if (entry.type === "session_info") {
+				name = typeof entry.name === "string" ? entry.name.trim() || undefined : undefined;
+				continue;
+			}
+
+			if (preview === undefined && entry.type === "message") {
+				const text = userMessageText(entry.message);
+				if (text) preview = toPreview(text);
+			}
+		}
+	}
+
+	if (id === undefined) return null;
+	return { filePath, id, name, preview, lastActivity };
+}
+
+async function readOne(filePath: string): Promise<SessionSummary | null> {
+	try {
+		const stats = await stat(filePath);
+		return await readSessionSummary(filePath, stats.mtimeMs);
+	} catch {
+		return null;
+	}
+}
+
+/** Lists a session directory newest first, skipping anything unreadable. */
+export async function listSessions(sessionDir: string): Promise<SessionSummary[]> {
+	let names: string[];
+	try {
+		const entries = await readdir(sessionDir, { withFileTypes: true });
+		names = entries
+			.filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.endsWith(".jsonl"))
+			.map((entry) => join(sessionDir, entry.name));
+	} catch {
+		return [];
+	}
+
+	const summaries: SessionSummary[] = [];
+	for (let index = 0; index < names.length; index += READ_CONCURRENCY) {
+		const chunk = names.slice(index, index + READ_CONCURRENCY);
+		const results = await Promise.all(chunk.map((filePath) => readOne(filePath)));
+		for (const result of results) {
+			if (result) summaries.push(result);
+		}
+	}
+
+	return summaries.sort((a, b) => b.lastActivity - a.lastActivity);
+}

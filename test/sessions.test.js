@@ -1,0 +1,216 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+
+const { listSessions, readSessionSummary } = require("../dist/pi/sessions.js");
+
+const HEAD = 64 * 1024;
+const TAIL = 64 * 1024;
+
+function tempDir() {
+	const dir = mkdtempSync(join(tmpdir(), "pi-sessions-"));
+	return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+const HEADER = '{"type":"session","version":3,"id":"01a17edb-6cd3-736c-9bac-386cdba1da73","timestamp":"2026-10-27T19:34:31.892Z","cwd":"/w"}\n';
+
+function message(text) {
+	return `${JSON.stringify({ type: "message", id: "m1", parentId: null, message: { role: "user", content: [{ type: "text", text }] } })}\n`;
+}
+
+function sessionInfo(name) {
+	return `${JSON.stringify({ type: "session_info", id: "i1", parentId: null, name })}\n`;
+}
+
+test("reads a named session", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "a.jsonl");
+		writeFileSync(file, HEADER + message("first prompt here") + sessionInfo("refactor-auth"));
+		const summary = await readSessionSummary(file, 1000);
+		assert.equal(summary.id, "01a17edb-6cd3-736c-9bac-386cdba1da73");
+		assert.equal(summary.name, "refactor-auth");
+		assert.equal(summary.preview, "first prompt here");
+		assert.equal(summary.lastActivity, 1000);
+	} finally {
+		cleanup();
+	}
+});
+
+test("falls back to the first user message when unnamed", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "b.jsonl");
+		writeFileSync(file, HEADER + message("explain the build\nplease"));
+		const summary = await readSessionSummary(file, 1);
+		assert.equal(summary.name, undefined);
+		assert.equal(summary.preview, "explain the build please");
+	} finally {
+		cleanup();
+	}
+});
+
+test("a later empty name clears the recorded name", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "c.jsonl");
+		writeFileSync(file, HEADER + sessionInfo("temporary") + sessionInfo("") + message("fallback text"));
+		const summary = await readSessionSummary(file, 1);
+		assert.equal(summary.name, undefined);
+		assert.equal(summary.preview, "fallback text");
+	} finally {
+		cleanup();
+	}
+});
+
+test("rejects a file whose first entry is not a session header", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "d.jsonl");
+		writeFileSync(file, message("not a session"));
+		assert.equal(await readSessionSummary(file, 1), null);
+	} finally {
+		cleanup();
+	}
+});
+
+test("rejects an empty file", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "e.jsonl");
+		writeFileSync(file, "");
+		assert.equal(await readSessionSummary(file, 1), null);
+	} finally {
+		cleanup();
+	}
+});
+
+test("tolerates a trailing partial line", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "f.jsonl");
+		writeFileSync(file, HEADER + message("partial tail") + '{"type":"session_info","name":"half');
+		const summary = await readSessionSummary(file, 1);
+		assert.equal(summary.preview, "partial tail");
+	} finally {
+		cleanup();
+	}
+});
+
+function buildLargeFile(dir, name, infoAtTailStart, prefixText) {
+	const info = sessionInfo(name);
+	if (infoAtTailStart) {
+		// Total size B + TAIL, so the tail window starts exactly at B, which is a line start.
+		const boundary = 200000;
+		const padding = "x".repeat(boundary - 1 - Buffer.byteLength(HEADER));
+		const trailing = "z".repeat(TAIL - Buffer.byteLength(info));
+		const content = HEADER + padding + "\n" + info + trailing;
+		const file = join(dir, "large-boundary.jsonl");
+		writeFileSync(file, content);
+		return { file, content };
+	}
+
+	const longLine = "y".repeat(200000);
+	const content = HEADER + message(prefixText || "") + longLine + "\n" + info;
+	const file = join(dir, "large-midline.jsonl");
+	writeFileSync(file, content);
+	return { file, content };
+}
+
+test("finds a name deep in a large file when the tail window starts mid-line", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const { file, content } = buildLargeFile(dir, "deep-name", false, "first prompt");
+		const size = Buffer.byteLength(content);
+		const tailStart = size - TAIL;
+		const byteBeforeTail = Buffer.from(content).at(tailStart - 1);
+		assert.notEqual(byteBeforeTail, 0x0a, "fixture must start the tail window mid-line");
+
+		const summary = await readSessionSummary(file, 1);
+		assert.equal(summary.name, "deep-name");
+		assert.equal(summary.preview, "first prompt");
+	} finally {
+		cleanup();
+	}
+});
+
+test("keeps the first line when the tail window starts on a line boundary", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const { file, content } = buildLargeFile(dir, "boundary-name", true);
+		const size = Buffer.byteLength(content);
+		const tailStart = size - TAIL;
+		assert.equal(Buffer.from(content).at(tailStart - 1), 0x0a);
+		assert.ok(Buffer.from(content).subarray(tailStart).toString().startsWith('{"type":"session_info"'));
+
+		const summary = await readSessionSummary(file, 1);
+		assert.equal(summary.name, "boundary-name");
+	} finally {
+		cleanup();
+	}
+});
+
+test("a 30 MB session is read without loading it", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "huge.jsonl");
+		const line = `${JSON.stringify({ type: "message", id: "m", message: { role: "assistant", content: "z".repeat(900) } })}\n`;
+		const chunk = line.repeat(1000);
+		const chunks = Math.ceil((30 * 1024 * 1024) / Buffer.byteLength(chunk));
+		writeFileSync(file, HEADER + chunk.repeat(chunks) + sessionInfo("huge-name"));
+
+		const started = process.hrtime.bigint();
+		const summary = await readSessionSummary(file, 1);
+		const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
+
+		assert.equal(summary.name, "huge-name");
+		assert.ok(elapsedMs < 100, `expected a bounded read, took ${elapsedMs.toFixed(1)} ms`);
+	} finally {
+		cleanup();
+	}
+});
+
+test("lists sessions newest first and skips foreign files", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		writeFileSync(join(dir, "old.jsonl"), HEADER + message("older prompt"));
+		writeFileSync(join(dir, "new.jsonl"), HEADER.replace("01a17edb", "02b17edb") + message("newer prompt"));
+		writeFileSync(join(dir, "notes.txt"), "not a session");
+		writeFileSync(join(dir, "broken.jsonl"), "garbage");
+		const oldTime = new Date("2026-01-01T00:00:00Z");
+		const newTime = new Date("2026-02-01T00:00:00Z");
+		require("node:fs").utimesSync(join(dir, "old.jsonl"), oldTime, oldTime);
+		require("node:fs").utimesSync(join(dir, "new.jsonl"), newTime, newTime);
+
+		const sessions = await listSessions(dir);
+		assert.equal(sessions.length, 2);
+		assert.equal(sessions[0].preview, "newer prompt");
+		assert.equal(sessions[1].preview, "older prompt");
+	} finally {
+		cleanup();
+	}
+});
+
+test("a missing session directory lists nothing", async () => {
+	assert.deepEqual(await listSessions(join(tmpdir(), "does-not-exist-pi-sessions")), []);
+});
+
+test("lists sessions from two workspace folders independently", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const first = join(dir, "one");
+		const second = join(dir, "two");
+		mkdirSync(first);
+		mkdirSync(second);
+		writeFileSync(join(first, "a.jsonl"), HEADER + message("from one"));
+		writeFileSync(join(second, "b.jsonl"), HEADER + message("from two"));
+
+		assert.equal((await listSessions(first)).length, 1);
+		assert.equal((await listSessions(second)).length, 1);
+		assert.equal((await listSessions(first))[0].preview, "from one");
+	} finally {
+		cleanup();
+	}
+});

@@ -1,14 +1,73 @@
-# Codebase Submodule
+# Pi for VS Code
 
-This directory is the single codebase submodule (Tier 2) containing all application source code, domain packages, and native toolchains.
+A thin sidebar for the [pi](https://pi.dev) coding agent. It lists the pi
+sessions of the open folder and the pi packages installed on this machine, and
+does nothing else: the agent itself runs in a normal VS Code terminal.
 
-## Execution Context
+## Requirements
 
-All build, test, lint, and packaging commands execute with working directory strictly inside this module.
+- VS Code 1.85 or newer.
+- `pi` installed and reachable. If the editor cannot find it, set
+  `pi.executablePath`.
 
-## Pre-Push Verification
+## Views
 
-This module must provide `./scripts/check.sh` implementing the native 6-slot verification lane:
-```bash
-./scripts/check.sh [--quick]
+The Pi icon in the activity bar holds two views.
+
+**Sessions** lists the pi sessions recorded for the open folder, newest first,
+labelled with the session's name or, when it has none, an excerpt of its first
+message. Clicking one opens it in an editor tab, next to your files. The `+`
+button opens a new session. With several folders open, the view lists sessions
+from each and the new-session button asks which folder to use.
+
+**Pi Extensions** lists installed packages grouped by scope. Right-click a
+package to update or uninstall it; the extension runs `pi update` and
+`pi remove` and then tells open sessions to reload. Entries under `extensions`
+in pi's settings (builtin toggles, local resource paths) are listed but not
+actionable.
+
+## Settings
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `pi.executablePath` | `""` | Path to the pi executable. Empty means: resolve from `PATH`, then from a login shell. |
+
+Resolution is cached for the window, so the login-shell probe runs at most once.
+
+## Keyboard shortcuts
+
+VS Code handles some chords before the terminal sees them, which includes pi's
+model cycling. To forward them, add these to your settings:
+
+```json
+{
+  "terminal.integrated.commandsToSkipShell": [
+    "-workbench.action.quickOpen",
+    "-workbench.action.showCommands"
+  ]
+}
 ```
+
+This affects every terminal in the window. Images do not render in the
+integrated terminal, and a fullscreen pi (`tuiMode: fullscreen`) uses the
+alternate screen, which costs scrollback; `tuiMode: regular` keeps history.
+
+## Development
+
+```bash
+npm install
+npm run compile
+npm test
+```
+
+Press `F5` in VS Code to launch an Extension Development Host. The lanes run
+with `./scripts/check.sh --quick`.
+
+## Packaging
+
+```bash
+npx @vscode/vsce package
+```
+
+The package contains compiled output, the manifest, and the icon. It has no
+runtime dependencies, so an updated `pi` never requires a new build.
