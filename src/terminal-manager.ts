@@ -64,6 +64,14 @@ export class SessionTerminalManager implements vscode.Disposable {
 		return false;
 	}
 
+	/** True while at least one tracked terminal still has a live process. */
+	hasRunningSessions(): boolean {
+		for (const terminal of this.terminals.keys()) {
+			if (terminal.exitStatus === undefined) return true;
+		}
+		return false;
+	}
+
 	/** Best effort: a terminal that already exited must not fail the caller. */
 	reloadSessions(): void {
 		for (const terminal of this.terminals.keys()) {

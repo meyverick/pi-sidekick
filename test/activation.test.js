@@ -168,19 +168,22 @@ function loadExtensionWith(fake) {
 }
 
 function stubUpdates(pi, packageLookup = () => undefined) {
-	const listeners = [];
-	return {
-		listeners,
+	const stub = {
+		listeners: [],
+		invalidated: 0,
 		onDidChange: (listener) => {
-			listeners.push(listener);
+			stub.listeners.push(listener);
 			return { dispose: () => {} };
 		},
 		pi,
 		package: packageLookup,
 		ensureChecked: () => {},
-		invalidate: () => {},
+		invalidate: () => {
+			stub.invalidated += 1;
+		},
 		dispose: () => {},
 	};
+	return stub;
 }
 
 function activateFake(extension, updates = stubUpdates()) {
@@ -256,6 +259,7 @@ test("activate registers the views and commands from the manifest", async (t) =>
 			"pi.session.new",
 			"pi.session.open",
 			"pi.session.rename",
+		"pi.updates.refresh",
 		],
 	);
 	assert.ok(context.subscriptions.length >= 6, "registrations must be disposable");
@@ -664,4 +668,87 @@ test("a current package offers no inline update action", async (t) => {
 	const groups = await provider.getChildren();
 	const [item] = await provider.getChildren(groups[0]);
 	assert.equal(item.contextValue, "piPackageItem");
+});
+
+test("the refresh command re-runs the update check", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	const updates = activateFake(extension);
+
+	await state.commands.get("pi.updates.refresh")();
+	assert.equal(updates.invalidated, 1);
+});
+
+test("pi self-update is refused while a session is running", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { root } = setup(t, { workspacePath });
+
+	const argvFile = join(root, "self-argv.txt");
+	const fakeBinary = join(root, "pi");
+	writeFileSync(fakeBinary, '#!/bin/sh\nprintf "%s\\n" "$@" > "$PI_TEST_ARGV"\nexit 0\n', { mode: 0o755 });
+
+	const previousArgv = process.env.PI_TEST_ARGV;
+	process.env.PI_TEST_ARGV = argvFile;
+	t.after(() => {
+		if (previousArgv === undefined) delete process.env.PI_TEST_ARGV;
+		else process.env.PI_TEST_ARGV = previousArgv;
+	});
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: fakeBinary,
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	const updates = activateFake(extension, stubUpdates({ installed: "1.0.0", latest: "1.1.0" }));
+
+	await state.commands.get("pi.session.open")({
+		filePath: "/tmp/running.jsonl",
+		label: "running",
+		cwd: workspacePath,
+	});
+	await state.commands.get("pi.self.update")();
+
+	assert.equal(state.warnings.length, 1);
+	assert.match(state.warnings[0], /Close the open pi session tabs/);
+	assert.throws(() => readFileSync(argvFile, "utf8"), "pi must not be spawned while a session runs");
+	assert.equal(updates.invalidated, 0);
+});
+
+test("pi self-update runs when no session is open", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { root } = setup(t, { workspacePath });
+
+	const argvFile = join(root, "self-argv-ok.txt");
+	const fakeBinary = join(root, "pi-ok");
+	writeFileSync(fakeBinary, '#!/bin/sh\nprintf "%s\\n" "$@" > "$PI_TEST_ARGV"\nexit 0\n', { mode: 0o755 });
+
+	const previousArgv = process.env.PI_TEST_ARGV;
+	process.env.PI_TEST_ARGV = argvFile;
+	t.after(() => {
+		if (previousArgv === undefined) delete process.env.PI_TEST_ARGV;
+		else process.env.PI_TEST_ARGV = previousArgv;
+	});
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: fakeBinary,
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	const updates = activateFake(extension, stubUpdates({ installed: "1.0.0", latest: "1.1.0" }));
+
+	await state.commands.get("pi.self.update")();
+
+	const argv = readFileSync(argvFile, "utf8").trim().split("\n");
+	assert.deepEqual(argv, ["update"]);
+	assert.equal(updates.invalidated, 1);
+	assert.match(state.messages[0], /Restart open sessions/);
 });

@@ -50,6 +50,11 @@ processes usually survive and reconnect, and the extension re-adopts them.
 The extension itself never leaves a process behind: the only children it spawns
 are `pi install`, `pi update` and `pi remove`, which run to completion.
 
+Updating pi is refused while a session tab started here is still running, since
+replacing an installed binary under a live process can break it. Close those
+tabs (or quit pi inside them) and try again. The refresh button in either view
+header re-checks for updates immediately.
+
 ## Tab titles
 
 A pi session is a Node script, so VS Code's default tab template (`${process}`)

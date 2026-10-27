@@ -120,8 +120,9 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			uninstallPackage(item, packageDeps),
 		),
 		vscode.commands.registerCommand("pi.self.update", () =>
-			updatePi({ resolver, configuredPath: configuredExecutablePath, updates }),
+			updatePi({ resolver, configuredPath: configuredExecutablePath, updates, terminals }),
 		),
+		vscode.commands.registerCommand("pi.updates.refresh", () => updates.invalidate()),
 	);
 
 	updates.ensureChecked();

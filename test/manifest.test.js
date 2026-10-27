@@ -19,6 +19,7 @@ test("every contributed command is also listed for a view", () => {
 		"pi.session.new",
 		"pi.session.open",
 		"pi.session.rename",
+		"pi.updates.refresh",
 	]);
 });
 

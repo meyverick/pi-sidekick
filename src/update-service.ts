@@ -3,6 +3,7 @@ import { messageOf } from "./errors";
 import { runPi, type PiExecutableResolver } from "./pi/executable";
 import { getAgentDir, getGlobalSettingsPath, getWorkspaceSettingsPath } from "./pi/paths";
 import { listPackages, type PiPackageEntry } from "./pi/settings";
+import type { SessionTerminalManager } from "./terminal-manager";
 import {
 	compareVersions,
 	createRegistryFetcher,
@@ -122,8 +123,16 @@ export function updatePi(deps: {
 	resolver: PiExecutableResolver;
 	configuredPath: () => string;
 	updates: UpdateStatus;
+	terminals: SessionTerminalManager;
 }): Thenable<void> {
 	return (async () => {
+		if (deps.terminals.hasRunningSessions()) {
+			void vscode.window.showWarningMessage(
+				"Close the open pi session tabs before updating pi. A running session keeps the old code and can break if files are replaced underneath it.",
+			);
+			return;
+		}
+
 		let executable: string;
 		try {
 			executable = await deps.resolver.resolve(deps.configuredPath());
