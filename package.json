@@ -19,7 +19,7 @@
         {
           "id": "pi-container",
           "title": "Pi",
-          "icon": "media/pi-icon.svg"
+          "icon": "media/pi-logo.svg"
         }
       ]
     },
@@ -64,6 +64,11 @@
         "command": "pi.extension.uninstall",
         "title": "Uninstall",
         "icon": "$(trash)"
+      },
+      {
+        "command": "pi.self.update",
+        "title": "Update Pi",
+        "icon": "$(cloud-download)"
       }
     ],
     "menus": {
@@ -71,13 +76,23 @@
         {
           "command": "pi.session.new",
           "when": "view == pi.sessionsView",
-          "group": "navigation"
+          "group": "navigation@1"
+        },
+        {
+          "command": "pi.self.update",
+          "when": "view == pi.sessionsView && pi.piUpdateAvailable",
+          "group": "navigation@2"
         }
       ],
       "view/item/context": [
         {
           "command": "pi.extension.install",
           "when": "view == pi.extensionsView && viewItem == piScopeGroup",
+          "group": "inline"
+        },
+        {
+          "command": "pi.extension.update",
+          "when": "view == pi.extensionsView && viewItem == piPackageItemUpdatable",
           "group": "inline"
         },
         {

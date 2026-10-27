@@ -4,15 +4,25 @@ import { getAgentDir, getGlobalSettingsPath, getWorkspaceSettingsPath } from "./
 import { installArgs, normalizeInstallSource, removeArgs, updateArgs } from "./pi/commands";
 import { runPi, type PiExecutableResolver } from "./pi/executable";
 import { listPackages, type PiPackageEntry, type PiScope } from "./pi/settings";
+import type { UpdateInfo } from "./pi/updates";
 import type { SessionTerminalManager } from "./terminal-manager";
+import type { UpdateStatus } from "./update-service";
 
 export class PiPackageItem extends vscode.TreeItem {
-	constructor(readonly entry: PiPackageEntry) {
+	constructor(
+		readonly entry: PiPackageEntry,
+		readonly update?: UpdateInfo,
+	) {
 		super(entry.source, vscode.TreeItemCollapsibleState.None);
 		this.id = `${entry.scope}:${entry.source}`;
-		this.description = entry.version;
-		this.tooltip = `${entry.source} (${entry.scope})`;
-		this.contextValue = entry.kind === "package" ? "piPackageItem" : "piExtensionEntry";
+		this.description = update ? `${update.installed} → ${update.latest}` : entry.version;
+
+		const tooltip = [`${entry.source} (${entry.scope})`];
+		if (update) tooltip.push(`Update available: ${update.installed} → ${update.latest}`);
+		this.tooltip = tooltip.join("\n");
+
+		this.contextValue =
+			entry.kind !== "package" ? "piExtensionEntry" : update ? "piPackageItemUpdatable" : "piPackageItem";
 		this.iconPath = new vscode.ThemeIcon(entry.kind === "package" ? "package" : "extensions");
 	}
 }
@@ -30,6 +40,8 @@ export class ExtensionsTreeProvider implements vscode.TreeDataProvider<vscode.Tr
 	private readonly emitter = new vscode.EventEmitter<void>();
 	readonly onDidChangeTreeData = this.emitter.event;
 
+	constructor(private readonly updates: UpdateStatus) {}
+
 	refresh(): void {
 		this.emitter.fire();
 	}
@@ -43,7 +55,9 @@ export class ExtensionsTreeProvider implements vscode.TreeDataProvider<vscode.Tr
 			return [new ScopeGroupItem("workspace", "Workspace"), new ScopeGroupItem("global", "Global")];
 		}
 		if (!(element instanceof ScopeGroupItem)) return [];
-		return (await this.load()).filter((entry) => entry.scope === element.scope).map((entry) => new PiPackageItem(entry));
+		return (await this.load())
+			.filter((entry) => entry.scope === element.scope)
+			.map((entry) => new PiPackageItem(entry, this.updates.package(entry)));
 	}
 
 	private async load(): Promise<PiPackageEntry[]> {
@@ -59,6 +73,7 @@ export interface PackageActionDeps {
 	resolver: PiExecutableResolver;
 	terminals: SessionTerminalManager;
 	provider: ExtensionsTreeProvider;
+	updates: UpdateStatus;
 	configuredPath: () => string;
 	/** pi resolves project-scoped packages relative to its working directory. */
 	workspaceRoot: () => string | undefined;
@@ -98,6 +113,7 @@ export function installPackage(group: ScopeGroupItem, deps: PackageActionDeps): 
 					try {
 						await runPi(executable, installArgs(source, scope), deps.workspaceRoot());
 						deps.provider.refresh();
+						deps.updates.invalidate();
 						deps.terminals.reloadSessions();
 						void vscode.window.showInformationMessage(`Installed ${source}.`);
 					} catch (error) {
@@ -118,6 +134,7 @@ export function updatePackage(item: PiPackageItem, deps: PackageActionDeps): The
 				try {
 					await runPi(executable, updateArgs(source), deps.workspaceRoot());
 					deps.provider.refresh();
+					deps.updates.invalidate();
 					deps.terminals.reloadSessions();
 					void vscode.window.showInformationMessage(`Updated ${source}.`);
 				} catch (error) {
@@ -141,6 +158,7 @@ export async function uninstallPackage(item: PiPackageItem, deps: PackageActionD
 		try {
 			await runPi(executable, removeArgs(source, item.entry.scope), deps.workspaceRoot());
 			deps.provider.refresh();
+			deps.updates.invalidate();
 			deps.terminals.reloadSessions();
 			void vscode.window.showInformationMessage(`Uninstalled ${source}.`);
 		} catch (error) {

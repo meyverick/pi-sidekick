@@ -11,6 +11,7 @@ import {
 	updatePackage,
 } from "./extensions-view";
 import { SessionTerminalManager, configuredExecutablePath } from "./terminal-manager";
+import { UpdateService, updatePi, type UpdateStatus } from "./update-service";
 
 /** Resolves the folder a new session should run in, asking only when ambiguous. */
 async function pickWorkspaceFolder(): Promise<string | undefined> {
@@ -27,11 +28,23 @@ async function pickWorkspaceFolder(): Promise<string | undefined> {
 	return picked?.path;
 }
 
-export function activate(context: vscode.ExtensionContext): void {
+export interface ActivationOptions {
+	/** Injected in tests; the real service talks to the registry. */
+	updates?: UpdateStatus;
+}
+
+export function activate(context: vscode.ExtensionContext, options?: ActivationOptions): void {
 	const resolver = new PiExecutableResolver();
 	const terminals = new SessionTerminalManager(resolver);
 	const sessions = new SessionsTreeProvider();
-	const extensions = new ExtensionsTreeProvider();
+	const updates =
+		options?.updates ??
+		new UpdateService({
+			resolver,
+			configuredPath: configuredExecutablePath,
+			workspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+		});
+	const extensions = new ExtensionsTreeProvider(updates);
 
 	const sessionsView = vscode.window.createTreeView("pi.sessionsView", { treeDataProvider: sessions });
 	const extensionsView = vscode.window.createTreeView("pi.extensionsView", { treeDataProvider: extensions });
@@ -40,16 +53,25 @@ export function activate(context: vscode.ExtensionContext): void {
 		resolver,
 		terminals,
 		provider: extensions,
+		updates,
 		configuredPath: configuredExecutablePath,
 		workspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
 	};
 	const renameDeps = { terminals, provider: sessions };
 
+	void vscode.commands.executeCommand("setContext", "pi.piUpdateAvailable", updates.pi !== undefined);
+
 	context.subscriptions.push(
 		terminals,
 		sessions,
+		updates,
 		sessionsView,
 		extensionsView,
+
+		updates.onDidChange(() => {
+			extensions.refresh();
+			void vscode.commands.executeCommand("setContext", "pi.piUpdateAvailable", updates.pi !== undefined);
+		}),
 
 		vscode.workspace.onDidChangeWorkspaceFolders(() => {
 			sessions.refresh();
@@ -97,7 +119,12 @@ export function activate(context: vscode.ExtensionContext): void {
 		vscode.commands.registerCommand("pi.extension.uninstall", (item: PiPackageItem) =>
 			uninstallPackage(item, packageDeps),
 		),
+		vscode.commands.registerCommand("pi.self.update", () =>
+			updatePi({ resolver, configuredPath: configuredExecutablePath, updates }),
+		),
 	);
+
+	updates.ensureChecked();
 }
 
 export function deactivate(): void {}

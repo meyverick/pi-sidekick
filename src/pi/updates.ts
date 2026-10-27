@@ -1,0 +1,151 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import type { PiPackageEntry, PiScope } from "./settings";
+
+/**
+ * Update detection. pi records no update state of its own, so the extension
+ * compares the installed version with the registry's `latest` tag. Everything
+ * here is pure or takes its I/O as a parameter, so the network and the disk stay
+ * at the edges.
+ */
+
+export interface UpdateInfo {
+	installed: string;
+	latest: string;
+}
+
+export type FetchLatest = (packageName: string) => Promise<string | undefined>;
+
+const SEMVER = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+function parse(version: string): { parts: number[]; prerelease: string | undefined } | undefined {
+	const match = SEMVER.exec(version.trim());
+	if (!match) return undefined;
+	return {
+		parts: [Number(match[1]), Number(match[2] ?? 0), Number(match[3] ?? 0)],
+		prerelease: match[4],
+	};
+}
+
+/** Negative when `a` is older than `b`. A release outranks its prereleases. */
+export function compareVersions(a: string, b: string): number {
+	const left = parse(a);
+	const right = parse(b);
+	if (!left || !right) return 0;
+
+	for (let index = 0; index < 3; index += 1) {
+		const difference = (left.parts[index] ?? 0) - (right.parts[index] ?? 0);
+		if (difference !== 0) return difference;
+	}
+
+	if (left.prerelease === right.prerelease) return 0;
+	if (left.prerelease === undefined) return 1;
+	if (right.prerelease === undefined) return -1;
+	return left.prerelease < right.prerelease ? -1 : 1;
+}
+
+/** `npm:@scope/name@1.2.3` -> `@scope/name`; other sources have no registry entry. */
+export function npmNameOf(source: string): string | undefined {
+	if (!source.startsWith("npm:")) return undefined;
+	const spec = source.slice(4);
+	if (spec.startsWith("@")) {
+		const slash = spec.indexOf("/");
+		if (slash === -1) return undefined;
+		const at = spec.indexOf("@", slash);
+		return at === -1 ? spec : spec.slice(0, at);
+	}
+	const at = spec.indexOf("@");
+	return at === -1 ? spec : spec.slice(0, at);
+}
+
+export function parseInstalledVersion(manifest: unknown): string | undefined {
+	if (typeof manifest !== "object" || manifest === null) return undefined;
+	const version = (manifest as { version?: unknown }).version;
+	return typeof version === "string" && version.length > 0 ? version : undefined;
+}
+
+/** Where pi keeps a package's manifest after installing it. */
+export function installedManifestPath(entry: PiPackageEntry, roots: { agentDir: string; cwd?: string }): string | undefined {
+	const name = npmNameOf(entry.source);
+	if (!name) return undefined;
+	const root =
+		entry.scope === "workspace"
+			? roots.cwd
+				? join(roots.cwd, ".pi", "npm")
+				: undefined
+			: join(roots.agentDir, "npm");
+	if (!root) return undefined;
+	return join(root, "node_modules", name, "package.json");
+}
+
+export async function readInstalledVersion(path: string): Promise<string | undefined> {
+	try {
+		return parseInstalledVersion(JSON.parse(await readFile(path, "utf8")));
+	} catch {
+		return undefined;
+	}
+}
+
+export function registryPackageUrl(packageName: string): string {
+	return `https://registry.npmjs.org/${packageName.startsWith("@") ? packageName.replace("/", "%2F") : packageName}/latest`;
+}
+
+type FetchLike = (url: string, init?: { signal?: AbortSignal }) => Promise<{ ok: boolean; json(): Promise<unknown> }>;
+
+/** Reads the registry's `latest` tag, returning undefined on any failure. */
+export function createRegistryFetcher(fetchImpl: FetchLike, timeoutMs = 5000): FetchLatest {
+	return async (packageName) => {
+		try {
+			const response = await fetchImpl(registryPackageUrl(packageName), { signal: AbortSignal.timeout(timeoutMs) });
+			if (!response.ok) return undefined;
+			const body = await response.json();
+			return parseInstalledVersion(body);
+		} catch {
+			return undefined;
+		}
+	};
+}
+
+/** First version-looking token of `pi --version`. */
+export function parseVersionOutput(output: string): string | undefined {
+	const match = /\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?/.exec(output);
+	return match?.[0];
+}
+
+/** Only packages with a newer version in the registry are reported. */
+export async function findUpdates(
+	entries: readonly PiPackageEntry[],
+	options: {
+		agentDir: string;
+		cwd?: string;
+		fetchLatest: FetchLatest;
+		readVersion?: (path: string) => Promise<string | undefined>;
+	},
+): Promise<Map<string, UpdateInfo>> {
+	const readVersion = options.readVersion ?? readInstalledVersion;
+	const updates = new Map<string, UpdateInfo>();
+	const candidates = entries.filter((entry) => entry.kind === "package" && npmNameOf(entry.source) !== undefined);
+
+	await Promise.all(
+		candidates.map(async (entry) => {
+			const name = npmNameOf(entry.source);
+			const manifest = installedManifestPath(entry, { agentDir: options.agentDir, cwd: options.cwd });
+			if (!name || !manifest) return;
+
+			const installed = await readVersion(manifest);
+			if (!installed) return;
+
+			const latest = await options.fetchLatest(name);
+			if (!latest) return;
+			if (compareVersions(installed, latest) >= 0) return;
+
+			updates.set(`${entry.scope}:${entry.source}`, { installed, latest });
+		}),
+	);
+
+	return updates;
+}
+
+export function updateKey(scope: PiScope, source: string): string {
+	return `${scope}:${source}`;
+}

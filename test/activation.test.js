@@ -142,6 +142,11 @@ function createFakeVscode(state) {
 				state.commands.set(id, handler);
 				return { dispose: () => {} };
 			},
+			executeCommand: async (id, ...args) => {
+				state.executed ??= [];
+				state.executed.push({ id, args });
+				return undefined;
+			},
 		},
 	};
 }
@@ -160,6 +165,27 @@ function loadExtensionWith(fake) {
 	} finally {
 		Module._load = originalLoad;
 	}
+}
+
+function stubUpdates(pi, packageLookup = () => undefined) {
+	const listeners = [];
+	return {
+		listeners,
+		onDidChange: (listener) => {
+			listeners.push(listener);
+			return { dispose: () => {} };
+		},
+		pi,
+		package: packageLookup,
+		ensureChecked: () => {},
+		invalidate: () => {},
+		dispose: () => {},
+	};
+}
+
+function activateFake(extension, updates = stubUpdates()) {
+	extension.activate({ subscriptions: [] }, { updates });
+	return updates;
 }
 
 function setup(t, { workspacePath }) {
@@ -226,6 +252,7 @@ test("activate registers the views and commands from the manifest", async (t) =>
 			"pi.extension.install",
 			"pi.extension.uninstall",
 			"pi.extension.update",
+			"pi.self.update",
 			"pi.session.new",
 			"pi.session.open",
 			"pi.session.rename",
@@ -276,7 +303,7 @@ test("opening a session launches the editor terminal on the exact file", async (
 	};
 	const fake = createFakeVscode(state);
 	const extension = loadExtensionWith(fake);
-	extension.activate({ subscriptions: [] });
+	activateFake(extension);
 
 	await state.commands.get("pi.session.open")({
 		filePath: "/tmp/session.jsonl",
@@ -313,7 +340,7 @@ test("a failing pi surfaces its stderr and claims no success", async (t) => {
 	};
 	const fake = createFakeVscode(state);
 	const extension = loadExtensionWith(fake);
-	extension.activate({ subscriptions: [] });
+	activateFake(extension);
 
 	const provider = state.views[1].options.treeDataProvider;
 	const groups = await provider.getChildren();
@@ -346,7 +373,7 @@ test("updating a package reports success and reloads open sessions", async (t) =
 	};
 	const fake = createFakeVscode(state);
 	const extension = loadExtensionWith(fake);
-	extension.activate({ subscriptions: [] });
+	activateFake(extension);
 
 	await state.commands.get("pi.session.open")({
 		filePath: "/tmp/session.jsonl",
@@ -381,7 +408,7 @@ test("uninstall asks before removing and does nothing when dismissed", async (t)
 	};
 	const fake = createFakeVscode(state);
 	const extension = loadExtensionWith(fake);
-	extension.activate({ subscriptions: [] });
+	activateFake(extension);
 
 	const provider = state.views[1].options.treeDataProvider;
 	const groups = await provider.getChildren();
@@ -410,7 +437,7 @@ test("an unnamed session is labelled with its identifier", async (t) => {
 	};
 	const fake = createFakeVscode(state);
 	const extension = loadExtensionWith(fake);
-	extension.activate({ subscriptions: [] });
+	activateFake(extension);
 
 	const provider = state.views[0].options.treeDataProvider;
 	const labels = (await provider.getChildren()).map((item) => item.label);
@@ -429,7 +456,7 @@ test("rename writes pi's name record for a closed session", async (t) => {
 	};
 	const fake = createFakeVscode(state);
 	const extension = loadExtensionWith(fake);
-	extension.activate({ subscriptions: [] });
+	activateFake(extension);
 
 	const provider = state.views[0].options.treeDataProvider;
 	const items = await provider.getChildren();
@@ -458,7 +485,7 @@ test("rename is refused while the session is open in a terminal", async (t) => {
 	};
 	const fake = createFakeVscode(state);
 	const extension = loadExtensionWith(fake);
-	extension.activate({ subscriptions: [] });
+	activateFake(extension);
 
 	const file = join(sessionsDir, "s.jsonl");
 	const before = readFileSync(file, "utf8");
@@ -499,7 +526,7 @@ test("install normalizes the pasted command and targets the group's scope", asyn
 	};
 	const fake = createFakeVscode(state);
 	const extension = loadExtensionWith(fake);
-	extension.activate({ subscriptions: [] });
+	activateFake(extension);
 
 	const provider = state.views[1].options.treeDataProvider;
 	const groups = await provider.getChildren();
@@ -523,7 +550,7 @@ test("workspace-scoped package changes are refused without a folder", async (t) 
 	};
 	const fake = createFakeVscode(state);
 	const extension = loadExtensionWith(fake);
-	extension.activate({ subscriptions: [] });
+	activateFake(extension);
 
 	const provider = state.views[1].options.treeDataProvider;
 	const groups = await provider.getChildren();
@@ -545,7 +572,7 @@ test("a burst of session writes collapses into one refresh", async (t) => {
 	};
 	const fake = createFakeVscode(state);
 	const extension = loadExtensionWith(fake);
-	extension.activate({ subscriptions: [] });
+	activateFake(extension);
 
 	const provider = state.views[0].options.treeDataProvider;
 	await provider.getChildren();
@@ -580,7 +607,7 @@ test("a session restored by a window reload stays guarded", async (t) => {
 	};
 	const fake = createFakeVscode(state);
 	const extension = loadExtensionWith(fake);
-	extension.activate({ subscriptions: [] });
+	activateFake(extension);
 
 	const provider = state.views[0].options.treeDataProvider;
 	const [item] = await provider.getChildren();
@@ -588,4 +615,53 @@ test("a session restored by a window reload stays guarded", async (t) => {
 
 	assert.equal(state.inputBoxes.length, 0, "the reloaded session must still be treated as open");
 	assert.match(state.messages[0], /\/name/);
+});
+
+test("an available update marks the row and sets the header context key", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+
+	const updates = activateFake(
+		extension,
+		stubUpdates({ installed: "1.4.0", latest: "1.5.0" }, () => ({ installed: "1.0.0", latest: "1.1.0" })),
+	);
+
+	const [initial] = state.executed;
+	assert.deepEqual(initial, { id: "setContext", args: ["pi.piUpdateAvailable", true] });
+
+	const provider = state.views[1].options.treeDataProvider;
+	const groups = await provider.getChildren();
+	const [item] = await provider.getChildren(groups[0]);
+	assert.equal(item.contextValue, "piPackageItemUpdatable");
+	assert.equal(item.description, "1.0.0 → 1.1.0");
+	assert.match(item.tooltip, /Update available: 1\.0\.0 → 1\.1\.0/);
+
+	// The service firing again refreshes the context key without a manual reload.
+	updates.listeners[0]();
+	assert.equal(state.executed.length, 2);
+});
+
+test("a current package offers no inline update action", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	activateFake(extension, stubUpdates(undefined, () => undefined));
+
+	const provider = state.views[1].options.treeDataProvider;
+	const groups = await provider.getChildren();
+	const [item] = await provider.getChildren(groups[0]);
+	assert.equal(item.contextValue, "piPackageItem");
 });

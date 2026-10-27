@@ -15,6 +15,7 @@ test("every contributed command is also listed for a view", () => {
 		"pi.extension.install",
 		"pi.extension.uninstall",
 		"pi.extension.update",
+		"pi.self.update",
 		"pi.session.new",
 		"pi.session.open",
 		"pi.session.rename",
