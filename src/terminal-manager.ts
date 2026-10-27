@@ -14,7 +14,7 @@ export interface OpenSessionInput {
  * with files, and keeps the set needed to broadcast `/reload`.
  */
 export class SessionTerminalManager implements vscode.Disposable {
-	private readonly terminals = new Set<vscode.Terminal>();
+	private readonly terminals = new Map<vscode.Terminal, string | undefined>();
 	private readonly closeListener: vscode.Disposable;
 
 	constructor(private readonly resolver: PiExecutableResolver) {
@@ -33,13 +33,21 @@ export class SessionTerminalManager implements vscode.Disposable {
 			iconPath: new vscode.ThemeIcon("hubot"),
 			location: vscode.TerminalLocation.Editor,
 		});
-		this.terminals.add(terminal);
+		this.terminals.set(terminal, input.sessionFile);
 		terminal.show(false);
+	}
+
+	/** True when this window already runs that exact session file. */
+	isSessionOpen(sessionFile: string): boolean {
+		for (const tracked of this.terminals.values()) {
+			if (tracked === sessionFile) return true;
+		}
+		return false;
 	}
 
 	/** Best effort: a terminal that already exited must not fail the caller. */
 	reloadSessions(): void {
-		for (const terminal of this.terminals) {
+		for (const terminal of this.terminals.keys()) {
 			try {
 				terminal.sendText("/reload", true);
 			} catch {

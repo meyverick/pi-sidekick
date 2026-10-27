@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
+import { messageOf } from "./errors";
 import { getAgentDir, getGlobalSettingsPath, getWorkspaceSettingsPath } from "./pi/paths";
-import { updateArgs, removeArgs } from "./pi/commands";
+import { installArgs, normalizeInstallSource, removeArgs, updateArgs } from "./pi/commands";
 import { runPi, type PiExecutableResolver } from "./pi/executable";
 import { listPackages, type PiPackageEntry, type PiScope } from "./pi/settings";
 import type { SessionTerminalManager } from "./terminal-manager";
@@ -16,7 +17,7 @@ export class PiPackageItem extends vscode.TreeItem {
 	}
 }
 
-class ScopeGroupItem extends vscode.TreeItem {
+export class ScopeGroupItem extends vscode.TreeItem {
 	constructor(readonly scope: PiScope, label: string) {
 		super(label, vscode.TreeItemCollapsibleState.Expanded);
 		this.id = `group:${scope}`;
@@ -61,10 +62,6 @@ export interface PackageActionDeps {
 	configuredPath: () => string;
 }
 
-function messageOf(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 async function withExecutable(deps: PackageActionDeps, run: (executable: string) => Promise<void>): Promise<void> {
 	let executable: string;
 	try {
@@ -74,6 +71,35 @@ async function withExecutable(deps: PackageActionDeps, run: (executable: string)
 		return;
 	}
 	await run(executable);
+}
+
+export function installPackage(group: ScopeGroupItem, deps: PackageActionDeps): Thenable<void> {
+	const scope = group.scope;
+	return (async () => {
+		const input = await vscode.window.showInputBox({
+			title: `Install into ${scope} scope`,
+			prompt: "Package name, npm:<name>, git URL, local path, or a full pi install command",
+			placeHolder: "pi-token-speed",
+		});
+		const source = normalizeInstallSource(input ?? "");
+		if (!source) return;
+
+		await withExecutable(deps, async (executable) => {
+			await vscode.window.withProgress(
+				{ location: vscode.ProgressLocation.Notification, title: `Installing ${source}…` },
+				async () => {
+					try {
+						await runPi(executable, installArgs(source, scope));
+						deps.provider.refresh();
+						deps.terminals.reloadSessions();
+						void vscode.window.showInformationMessage(`Installed ${source}.`);
+					} catch (error) {
+						void vscode.window.showErrorMessage(`Install failed: ${messageOf(error)}`);
+					}
+				},
+			);
+		});
+	})();
 }
 
 export function updatePackage(item: PiPackageItem, deps: PackageActionDeps): Thenable<void> {

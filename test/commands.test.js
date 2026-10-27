@@ -1,7 +1,13 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { removeArgs, sessionArgs, updateArgs } = require("../dist/pi/commands.js");
+const {
+	installArgs,
+	normalizeInstallSource,
+	removeArgs,
+	sessionArgs,
+	updateArgs,
+} = require("../dist/pi/commands.js");
 const {
 	findOnPath,
 	PiExecutableNotFoundError,
@@ -24,6 +30,46 @@ test("removal has no -l for global scope", () => {
 test("session arguments carry the absolute file when resuming", () => {
 	assert.deepEqual(sessionArgs("/tmp/a.jsonl"), ["--session", "/tmp/a.jsonl"]);
 	assert.deepEqual(sessionArgs(), []);
+});
+
+test("install adds -l only for the workspace scope", () => {
+	assert.deepEqual(installArgs("npm:tool", "workspace"), ["install", "npm:tool", "-l"]);
+	assert.deepEqual(installArgs("npm:tool", "global"), ["install", "npm:tool"]);
+});
+
+test("a bare package name becomes an npm source", () => {
+	assert.equal(normalizeInstallSource("pi-token-speed"), "npm:pi-token-speed");
+	assert.equal(normalizeInstallSource("  @scope/tool  "), "npm:@scope/tool");
+});
+
+test("a prefixed source is left alone", () => {
+	assert.equal(normalizeInstallSource("npm:pi-token-speed"), "npm:pi-token-speed");
+	assert.equal(normalizeInstallSource("git:github.com/user/repo"), "git:github.com/user/repo");
+	assert.equal(normalizeInstallSource("git@github.com:user/repo.git"), "git@github.com:user/repo.git");
+	assert.equal(normalizeInstallSource("https://github.com/user/repo"), "https://github.com/user/repo");
+});
+
+test("a local path is left alone", () => {
+	assert.equal(normalizeInstallSource("./local/path"), "./local/path");
+	assert.equal(normalizeInstallSource("~/plugins/tool"), "~/plugins/tool");
+	assert.equal(normalizeInstallSource("/opt/tool"), "/opt/tool");
+});
+
+test("a pasted install command is reduced to its source", () => {
+	assert.equal(normalizeInstallSource("pi install npm:pi-token-speed"), "npm:pi-token-speed");
+	assert.equal(normalizeInstallSource("pi install pi-token-speed -l"), "npm:pi-token-speed");
+	assert.equal(normalizeInstallSource("pi install npm:x --local"), "npm:x");
+	assert.equal(normalizeInstallSource('  "pi install npm:x"  '), "npm:x");
+});
+
+test("quotes around a bare name are removed", () => {
+	assert.equal(normalizeInstallSource("'pi-token-speed'"), "npm:pi-token-speed");
+});
+
+test("empty input installs nothing", () => {
+	assert.equal(normalizeInstallSource(""), undefined);
+	assert.equal(normalizeInstallSource("   "), undefined);
+	assert.equal(normalizeInstallSource("pi install "), undefined);
 });
 
 function existsSet(paths) {

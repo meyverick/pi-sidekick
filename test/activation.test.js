@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const Module = require("node:module");
-const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 
@@ -10,6 +10,16 @@ const { join } = require("node:path");
  * the tree providers touch, so wiring mistakes fail here instead of at runtime.
  */
 function createFakeVscode(state) {
+	state.watchers ??= [];
+	state.inputBoxes ??= [];
+	state.messages ??= [];
+	state.errors ??= [];
+	state.warnings ??= [];
+	state.terminals ??= [];
+	state.sentText ??= [];
+	state.views ??= [];
+	state.commands ??= new Map();
+
 	class EventEmitter {
 		constructor() {
 			this.listeners = [];
@@ -46,11 +56,19 @@ function createFakeVscode(state) {
 		}
 	}
 
+	class RelativePattern {
+		constructor(base, pattern) {
+			this.base = base;
+			this.pattern = pattern;
+		}
+	}
+
 	return {
 		EventEmitter,
 		TreeItem,
 		ThemeIcon,
 		Uri,
+		RelativePattern,
 		TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
 		TerminalLocation: { Panel: 1, Editor: 2 },
 		ProgressLocation: { Notification: 15 },
@@ -59,6 +77,30 @@ function createFakeVscode(state) {
 			getConfiguration: (section) => ({
 				get: (key, fallback) => (section === "pi" && key === "executablePath" ? state.executablePath ?? fallback : fallback),
 			}),
+			createFileSystemWatcher: (glob) => {
+				const handlers = { change: [], create: [], delete: [] };
+				const watcher = {
+					glob,
+					onDidChange: (handler) => {
+						handlers.change.push(handler);
+						return { dispose: () => {} };
+					},
+					onDidCreate: (handler) => {
+						handlers.create.push(handler);
+						return { dispose: () => {} };
+					},
+					onDidDelete: (handler) => {
+						handlers.delete.push(handler);
+						return { dispose: () => {} };
+					},
+					dispose: () => {},
+					fireChange: () => {
+						for (const handler of handlers.change) handler({});
+					},
+				};
+				state.watchers.push(watcher);
+				return watcher;
+			},
 			onDidChangeWorkspaceFolders: () => ({ dispose: () => {} }),
 			onDidChangeConfiguration: () => ({ dispose: () => {} }),
 		},
@@ -88,6 +130,10 @@ function createFakeVscode(state) {
 				return undefined;
 			},
 			showQuickPick: async (items) => items[0],
+			showInputBox: async (options) => {
+				state.inputBoxes.push(options ?? {});
+				return state.inputBox;
+			},
 			withProgress: async (_options, task) => task(),
 		},
 		commands: {
@@ -145,7 +191,7 @@ function setup(t, { workspacePath }) {
 		rmSync(root, { recursive: true, force: true });
 	});
 
-	return { root, agent, agentSettings: join(agent, "settings.json") };
+	return { root, agent, agentSettings: join(agent, "settings.json"), sessionsDir: join(sessions, "ws") };
 }
 
 test("activate registers the views and commands from the manifest", async (t) => {
@@ -175,7 +221,14 @@ test("activate registers the views and commands from the manifest", async (t) =>
 	);
 	assert.deepEqual(
 		[...state.commands.keys()].sort(),
-		["pi.extension.uninstall", "pi.extension.update", "pi.session.new", "pi.session.open"],
+		[
+			"pi.extension.install",
+			"pi.extension.uninstall",
+			"pi.extension.update",
+			"pi.session.new",
+			"pi.session.open",
+			"pi.session.rename",
+		],
 	);
 	assert.ok(context.subscriptions.length >= 6, "registrations must be disposable");
 
@@ -338,4 +391,150 @@ test("uninstall asks before removing and does nothing when dismissed", async (t)
 	assert.equal(state.warnings.length, 1);
 	assert.match(state.warnings[0], /Uninstall pi package "npm:local-tool"/);
 	assert.deepEqual(state.errors, []);
+});
+
+test("an unnamed session is labelled with its identifier", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { sessionsDir } = setup(t, { workspacePath });
+	writeFileSync(
+		join(sessionsDir, "unnamed.jsonl"),
+		'{"type":"session","version":3,"id":"01aabbcc-1111-2222-3333-444455556666","timestamp":"2026-10-27T19:34:31.892Z","cwd":"/w"}\n' +
+			JSON.stringify({ type: "message", message: { role: "user", content: '<skill name="openspec-explore">Refer' } }) +
+			"\n",
+	);
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	extension.activate({ subscriptions: [] });
+
+	const provider = state.views[0].options.treeDataProvider;
+	const labels = (await provider.getChildren()).map((item) => item.label);
+	assert.deepEqual(labels, ["01aabbcc-1111-2222-3333-444455556666", "test-session"]);
+	assert.ok(!labels.some((label) => label.includes("skill name")), "the injected prompt must not leak into the label");
+});
+
+test("rename writes pi's name record for a closed session", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { sessionsDir } = setup(t, { workspacePath });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+		inputBox: "renamed-by-test",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	extension.activate({ subscriptions: [] });
+
+	const provider = state.views[0].options.treeDataProvider;
+	const items = await provider.getChildren();
+	await state.commands.get("pi.session.rename")(items[0]);
+
+	const file = join(sessionsDir, "s.jsonl");
+	const lines = readFileSync(file, "utf8").trim().split("\n");
+	assert.equal(JSON.parse(lines[lines.length - 1]).name, "renamed-by-test");
+	assert.equal(state.messages[0], 'Renamed session to "renamed-by-test".');
+
+	const relabelled = await provider.getChildren();
+	assert.equal(relabelled[0].label, "renamed-by-test");
+});
+
+test("rename is refused while the session is open in a terminal", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { root, sessionsDir } = setup(t, { workspacePath });
+
+	const fakeBinary = join(root, "pi");
+	writeFileSync(fakeBinary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: fakeBinary,
+		inputBox: "should-not-apply",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	extension.activate({ subscriptions: [] });
+
+	const file = join(sessionsDir, "s.jsonl");
+	const before = readFileSync(file, "utf8");
+	const provider = state.views[0].options.treeDataProvider;
+	const [item] = await provider.getChildren();
+
+	await state.commands.get("pi.session.open")({
+		filePath: item.summary.filePath,
+		label: item.label,
+		cwd: workspacePath,
+	});
+	await state.commands.get("pi.session.rename")(item);
+
+	assert.equal(readFileSync(file, "utf8"), before, "the file must not be touched");
+	assert.equal(state.inputBoxes.length, 0, "the prompt must not even open");
+	assert.match(state.messages[0], /\/name/);
+});
+
+test("install normalizes the pasted command and targets the group's scope", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { root } = setup(t, { workspacePath });
+
+	const argvFile = join(root, "argv.txt");
+	const fakeBinary = join(root, "pi");
+	writeFileSync(fakeBinary, '#!/bin/sh\nprintf "%s\\n" "$@" > "$PI_TEST_ARGV"\nexit 0\n', { mode: 0o755 });
+
+	const previousArgv = process.env.PI_TEST_ARGV;
+	process.env.PI_TEST_ARGV = argvFile;
+	t.after(() => {
+		if (previousArgv === undefined) delete process.env.PI_TEST_ARGV;
+		else process.env.PI_TEST_ARGV = previousArgv;
+	});
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: fakeBinary,
+		inputBox: "pi install pi-token-speed -l",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	extension.activate({ subscriptions: [] });
+
+	const provider = state.views[1].options.treeDataProvider;
+	const groups = await provider.getChildren();
+	await state.commands.get("pi.extension.install")(groups[0]);
+
+	const argv = readFileSync(argvFile, "utf8").trim().split("\n");
+	assert.deepEqual(argv, ["install", "npm:pi-token-speed", "-l"]);
+	assert.deepEqual(state.messages, ["Installed npm:pi-token-speed."]);
+	assert.deepEqual(state.errors, []);
+});
+
+test("a burst of session writes collapses into one refresh", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	extension.activate({ subscriptions: [] });
+
+	const provider = state.views[0].options.treeDataProvider;
+	await provider.getChildren();
+
+	let refreshes = 0;
+	provider.onDidChangeTreeData(() => {
+		refreshes += 1;
+	});
+
+	const watcher = state.watchers[0];
+	assert.ok(watcher, "the provider must watch the workspace session folder");
+	for (let index = 0; index < 8; index += 1) watcher.fireChange();
+
+	assert.equal(refreshes, 0, "refreshes must be deferred, not immediate");
+	await new Promise((resolve) => setTimeout(resolve, 900));
+	assert.equal(refreshes, 1, "eight writes must produce exactly one rebuild");
 });

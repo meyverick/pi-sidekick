@@ -1,9 +1,13 @@
 import * as vscode from "vscode";
+import { existsSync } from "node:fs";
+import { messageOf } from "./errors";
 import { getAgentDir, getGlobalSettingsPath, getWorkspaceSessionDir } from "./pi/paths";
-import { listSessions, type SessionSummary } from "./pi/sessions";
+import { appendSessionName, listSessions, sessionLabel, type SessionSummary } from "./pi/sessions";
 import { readSettingsFile } from "./pi/settings";
+import type { SessionTerminalManager } from "./terminal-manager";
 
-const PLACEHOLDER_LABEL = "Untitled session";
+/** A turn streams many writes; collapse them into one rebuild. */
+const WATCH_DEBOUNCE_MS = 750;
 
 function relativeTime(timestamp: number): string {
 	const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
@@ -13,24 +17,56 @@ function relativeTime(timestamp: number): string {
 	return `${Math.floor(seconds / 86400)}d ago`;
 }
 
-export function sessionLabel(summary: SessionSummary): string {
-	return summary.name ?? summary.preview ?? PLACEHOLDER_LABEL;
+export class SessionItem extends vscode.TreeItem {
+	constructor(
+		readonly summary: SessionSummary,
+		readonly cwd: string,
+		folderName: string,
+		multipleFolders: boolean,
+	) {
+		super(sessionLabel(summary), vscode.TreeItemCollapsibleState.None);
+
+		const relative = relativeTime(summary.lastActivity);
+		this.id = summary.filePath;
+		this.contextValue = "piSessionItem";
+		this.description = multipleFolders ? `${folderName} · ${relative}` : relative;
+
+		const tooltip = [
+			`ID: ${summary.id}`,
+			`Folder: ${cwd}`,
+			`File: ${summary.filePath}`,
+			`Last activity: ${new Date(summary.lastActivity).toLocaleString()}`,
+		];
+		if (summary.preview) tooltip.unshift(`First message: ${summary.preview}`);
+		this.tooltip = tooltip.join("\n");
+
+		this.iconPath = new vscode.ThemeIcon("history");
+		this.command = {
+			command: "pi.session.open",
+			title: "Open Session",
+			arguments: [{ filePath: summary.filePath, label: sessionLabel(summary), cwd }],
+		};
+	}
 }
 
 interface SessionRow {
 	summary: SessionSummary;
-	folderName: string;
 	cwd: string;
+	folderName: string;
 }
 
 /**
  * The Sessions view: every pi session belonging to the open folder, newest
- * first. Reading is delegated to the session module, so this type only builds
- * tree items and keeps no state between refreshes.
+ * first. It watches the session folders so a name changed from inside pi shows
+ * up without a manual refresh.
  */
-export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
+export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.TreeItem>, vscode.Disposable {
 	private readonly emitter = new vscode.EventEmitter<void>();
 	readonly onDidChangeTreeData = this.emitter.event;
+
+	private watchers: vscode.FileSystemWatcher[] = [];
+	private watchedKey = "";
+	private timer: NodeJS.Timeout | undefined;
 
 	refresh(): void {
 		this.emitter.fire();
@@ -42,42 +78,105 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.Tree
 
 	async getChildren(): Promise<vscode.TreeItem[]> {
 		const folders = vscode.workspace.workspaceFolders ?? [];
-		if (folders.length === 0) return [];
+		if (folders.length === 0) {
+			this.ensureWatchers([]);
+			return [];
+		}
 
 		const settings = await readSettingsFile(getGlobalSettingsPath(getAgentDir()));
+		const sessionDirs: string[] = [];
 		const rows: SessionRow[] = [];
+
 		for (const folder of folders) {
 			const cwd = folder.uri.fsPath;
 			const sessionDir = getWorkspaceSessionDir({ cwd, settingsSessionDir: settings?.sessionDir });
+			sessionDirs.push(sessionDir);
 			for (const summary of await listSessions(sessionDir)) {
-				rows.push({ summary, folderName: folder.name, cwd });
+				rows.push({ summary, cwd, folderName: folder.name });
 			}
 		}
 
+		this.ensureWatchers(sessionDirs);
 		rows.sort((a, b) => b.summary.lastActivity - a.summary.lastActivity);
 		const multipleFolders = folders.length > 1;
-		return rows.map((row) => this.toItem(row, multipleFolders));
+		return rows.map((row) => new SessionItem(row.summary, row.cwd, row.folderName, multipleFolders));
 	}
 
-	private toItem(row: SessionRow, multipleFolders: boolean): vscode.TreeItem {
-		const label = sessionLabel(row.summary);
-		const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
-		const relative = relativeTime(row.summary.lastActivity);
+	dispose(): void {
+		this.clearTimer();
+		this.disposeWatchers();
+		this.emitter.dispose();
+	}
 
-		item.id = row.summary.filePath;
-		item.description = multipleFolders ? `${row.folderName} · ${relative}` : relative;
-		item.tooltip = [
-			`ID: ${row.summary.id}`,
-			`Folder: ${row.cwd}`,
-			`File: ${row.summary.filePath}`,
-			`Last activity: ${new Date(row.summary.lastActivity).toLocaleString()}`,
-		].join("\n");
-		item.iconPath = new vscode.ThemeIcon("history");
-		item.command = {
-			command: "pi.session.open",
-			title: "Open Session",
-			arguments: [{ filePath: row.summary.filePath, label, cwd: row.cwd }],
-		};
-		return item;
+	private ensureWatchers(dirs: string[]): void {
+		// A watcher created before its folder exists never fires, so the folder's
+		// presence is part of the identity that decides whether to rebuild.
+		const key = dirs.map((dir) => `${dir}:${existsSync(dir)}`).join("|");
+		if (key === this.watchedKey) return;
+
+		this.disposeWatchers();
+		this.watchedKey = key;
+
+		for (const dir of dirs) {
+			if (!existsSync(dir)) continue;
+			const watcher = vscode.workspace.createFileSystemWatcher(
+				new vscode.RelativePattern(vscode.Uri.file(dir), "*.jsonl"),
+			);
+			const schedule = (): void => this.scheduleRefresh();
+			watcher.onDidChange(schedule);
+			watcher.onDidCreate(schedule);
+			watcher.onDidDelete(schedule);
+			this.watchers.push(watcher);
+		}
+	}
+
+	private disposeWatchers(): void {
+		for (const watcher of this.watchers) watcher.dispose();
+		this.watchers = [];
+	}
+
+	private scheduleRefresh(): void {
+		this.clearTimer();
+		this.timer = setTimeout(() => {
+			this.timer = undefined;
+			this.refresh();
+		}, WATCH_DEBOUNCE_MS);
+	}
+
+	private clearTimer(): void {
+		if (this.timer) {
+			clearTimeout(this.timer);
+			this.timer = undefined;
+		}
+	}
+}
+
+export interface RenameDeps {
+	terminals: SessionTerminalManager;
+	provider: SessionsTreeProvider;
+}
+
+export async function renameSession(item: SessionItem, deps: RenameDeps): Promise<void> {
+	if (deps.terminals.isSessionOpen(item.summary.filePath)) {
+		void vscode.window.showInformationMessage(
+			"This session is open in a terminal. Rename it there with /name so the running session stays in sync.",
+		);
+		return;
+	}
+
+	const name = await vscode.window.showInputBox({
+		prompt: "Session name",
+		value: item.summary.name ?? "",
+		placeHolder: "e.g. refactor-auth",
+		validateInput: (value) => (value.trim().length > 0 ? undefined : "Enter a name"),
+	});
+	if (name === undefined) return;
+
+	try {
+		await appendSessionName(item.summary.filePath, name);
+		deps.provider.refresh();
+		void vscode.window.showInformationMessage(`Renamed session to "${name.trim()}".`);
+	} catch (error) {
+		void vscode.window.showErrorMessage(`Rename failed: ${messageOf(error)}`);
 	}
 }

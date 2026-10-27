@@ -4,7 +4,7 @@ const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 
-const { listSessions, readSessionSummary } = require("../dist/pi/sessions.js");
+const { appendSessionName, listSessions, readSessionSummary, sessionLabel } = require("../dist/pi/sessions.js");
 
 const HEAD = 64 * 1024;
 const TAIL = 64 * 1024;
@@ -167,6 +167,110 @@ test("a 30 MB session is read without loading it", async () => {
 
 		assert.equal(summary.name, "huge-name");
 		assert.ok(elapsedMs < 100, `expected a bounded read, took ${elapsedMs.toFixed(1)} ms`);
+	} finally {
+		cleanup();
+	}
+});
+
+test("labels a named session by its name", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "label.jsonl");
+		writeFileSync(file, HEADER + sessionInfo("chosen-name"));
+		const summary = await readSessionSummary(file, 1);
+		assert.equal(sessionLabel(summary), "chosen-name");
+	} finally {
+		cleanup();
+	}
+});
+
+test("labels an unnamed session by its identifier, not its first message", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "label2.jsonl");
+		writeFileSync(file, HEADER + message('<skill name="openspec-explore" location="/x/SKILL.md">Refer'));
+		const summary = await readSessionSummary(file, 1);
+		assert.equal(sessionLabel(summary), "01a17edb-6cd3-736c-9bac-386cdba1da73");
+		assert.match(summary.preview, /openspec-explore/);
+	} finally {
+		cleanup();
+	}
+});
+
+test("appends a name entry pi can read back", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "rename.jsonl");
+		writeFileSync(file, HEADER + message("hello"));
+		const before = await readSessionSummary(file, 1);
+		await appendSessionName(file, "refactor-auth");
+
+		const after = await readSessionSummary(file, 1);
+		assert.equal(after.name, "refactor-auth");
+		assert.equal(after.id, before.id);
+		assert.equal(after.preview, "hello");
+
+		const lines = require("node:fs").readFileSync(file, "utf8").trim().split("\n");
+		const entry = JSON.parse(lines[lines.length - 1]);
+		assert.equal(entry.type, "session_info");
+		assert.equal(entry.name, "refactor-auth");
+		assert.equal(entry.parentId, before.lastEntryId);
+		assert.equal(typeof entry.id, "string");
+		assert.equal(entry.id.length, 8);
+		assert.ok(!Number.isNaN(Date.parse(entry.timestamp)));
+	} finally {
+		cleanup();
+	}
+});
+
+test("rename rewrites nothing that was already in the file", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "preserve.jsonl");
+		const original = HEADER + message("keep me");
+		writeFileSync(file, original);
+		await appendSessionName(file, "renamed");
+		const contents = require("node:fs").readFileSync(file, "utf8");
+		assert.ok(contents.startsWith(original), "existing bytes must be untouched");
+	} finally {
+		cleanup();
+	}
+});
+
+test("rename repairs a file that does not end with a newline", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "no-newline.jsonl");
+		writeFileSync(file, HEADER + message("tail").trimEnd());
+		await appendSessionName(file, "fixed");
+		const lines = require("node:fs").readFileSync(file, "utf8").trim().split("\n");
+		assert.equal(JSON.parse(lines[lines.length - 1]).name, "fixed");
+		const summary = await readSessionSummary(file, 1);
+		assert.equal(summary.name, "fixed");
+	} finally {
+		cleanup();
+	}
+});
+
+test("rename rejects an empty name", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "empty.jsonl");
+		writeFileSync(file, HEADER);
+		await assert.rejects(() => appendSessionName(file, "   "), /cannot be empty/);
+	} finally {
+		cleanup();
+	}
+});
+
+test("rename strips newlines from the name", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "newline.jsonl");
+		writeFileSync(file, HEADER);
+		await appendSessionName(file, "two\nlines");
+		const lines = require("node:fs").readFileSync(file, "utf8").trim().split("\n");
+		assert.equal(JSON.parse(lines[lines.length - 1]).name, "two lines");
 	} finally {
 		cleanup();
 	}

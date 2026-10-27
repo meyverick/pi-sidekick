@@ -1,12 +1,16 @@
 import * as vscode from "vscode";
+import { messageOf } from "./errors";
 import { PiExecutableResolver } from "./pi/executable";
-import { SessionsTreeProvider } from "./sessions-view";
-import { ExtensionsTreeProvider, PiPackageItem, uninstallPackage, updatePackage } from "./extensions-view";
+import { SessionsTreeProvider, SessionItem, renameSession } from "./sessions-view";
+import {
+	ExtensionsTreeProvider,
+	PiPackageItem,
+	ScopeGroupItem,
+	installPackage,
+	uninstallPackage,
+	updatePackage,
+} from "./extensions-view";
 import { SessionTerminalManager, configuredExecutablePath } from "./terminal-manager";
-
-function messageOf(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
 
 /** Resolves the folder a new session should run in, asking only when ambiguous. */
 async function pickWorkspaceFolder(): Promise<string | undefined> {
@@ -33,9 +37,11 @@ export function activate(context: vscode.ExtensionContext): void {
 	const extensionsView = vscode.window.createTreeView("pi.extensionsView", { treeDataProvider: extensions });
 
 	const packageDeps = { resolver, terminals, provider: extensions, configuredPath: configuredExecutablePath };
+	const renameDeps = { terminals, provider: sessions };
 
 	context.subscriptions.push(
 		terminals,
+		sessions,
 		sessionsView,
 		extensionsView,
 
@@ -76,6 +82,11 @@ export function activate(context: vscode.ExtensionContext): void {
 			},
 		),
 
+		vscode.commands.registerCommand("pi.session.rename", (item: SessionItem) => renameSession(item, renameDeps)),
+
+		vscode.commands.registerCommand("pi.extension.install", (item: ScopeGroupItem) =>
+			item instanceof ScopeGroupItem ? installPackage(item, packageDeps) : undefined,
+		),
 		vscode.commands.registerCommand("pi.extension.update", (item: PiPackageItem) => updatePackage(item, packageDeps)),
 		vscode.commands.registerCommand("pi.extension.uninstall", (item: PiPackageItem) =>
 			uninstallPackage(item, packageDeps),

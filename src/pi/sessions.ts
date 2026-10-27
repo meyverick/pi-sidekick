@@ -1,4 +1,6 @@
 import { open, readdir, stat } from "node:fs/promises";
+import { appendFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 /**
@@ -19,6 +21,8 @@ export interface SessionSummary {
 	name?: string;
 	preview?: string;
 	lastActivity: number;
+	/** Identifier of the file's last entry, used to chain appended entries. */
+	lastEntryId?: string;
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -90,6 +94,7 @@ function alignTail(raw: Buffer): Buffer {
 interface WindowText {
 	head: string;
 	tail: string;
+	endsWithNewline: boolean;
 }
 
 async function readWindows(filePath: string): Promise<WindowText | undefined> {
@@ -98,15 +103,38 @@ async function readWindows(filePath: string): Promise<WindowText | undefined> {
 		const { size } = await handle.stat();
 		if (size <= HEAD_BYTES + TAIL_BYTES) {
 			const buffer = size === 0 ? Buffer.alloc(0) : await readFully(handle, Buffer.allocUnsafe(size), 0);
-			return { head: buffer.toString("utf8"), tail: "" };
+			return {
+				head: buffer.toString("utf8"),
+				tail: "",
+				endsWithNewline: buffer.length === 0 || buffer[buffer.length - 1] === 0x0a,
+			};
 		}
 
 		const head = await readFully(handle, Buffer.allocUnsafe(HEAD_BYTES), 0);
 		const tailStart = size - TAIL_BYTES;
 		const rawTail = await readFully(handle, Buffer.allocUnsafe(TAIL_BYTES + 1), tailStart - 1);
-		return { head: head.toString("utf8"), tail: alignTail(rawTail).toString("utf8") };
+		return {
+			head: head.toString("utf8"),
+			tail: alignTail(rawTail).toString("utf8"),
+			endsWithNewline: rawTail[rawTail.length - 1] === 0x0a,
+		};
 	} finally {
 		await handle.close();
+	}
+}
+
+function* entriesOf(windows: WindowText): Generator<JsonRecord> {
+	for (const text of [windows.head, windows.tail]) {
+		for (const line of text.split("\n")) {
+			if (!line.trim()) continue;
+			let entry: JsonRecord | undefined;
+			try {
+				entry = asRecord(JSON.parse(line));
+			} catch {
+				continue;
+			}
+			if (entry) yield entry;
+		}
 	}
 }
 
@@ -123,39 +151,67 @@ export async function readSessionSummary(filePath: string, lastActivity: number)
 	let id: string | undefined;
 	let name: string | undefined;
 	let preview: string | undefined;
+	let lastEntryId: string | undefined;
 
-	for (const text of [windows.head, windows.tail]) {
-		for (const line of text.split("\n")) {
-			if (!line.trim()) continue;
+	for (const entry of entriesOf(windows)) {
+		if (typeof entry.id === "string") lastEntryId = entry.id;
 
-			let entry: JsonRecord | undefined;
-			try {
-				entry = asRecord(JSON.parse(line));
-			} catch {
-				continue;
-			}
-			if (!entry) continue;
+		if (id === undefined) {
+			if (entry.type !== "session" || typeof entry.id !== "string") return null;
+			id = entry.id;
+			continue;
+		}
 
-			if (id === undefined) {
-				if (entry.type !== "session" || typeof entry.id !== "string") return null;
-				id = entry.id;
-				continue;
-			}
+		if (entry.type === "session_info") {
+			name = typeof entry.name === "string" ? entry.name.trim() || undefined : undefined;
+			continue;
+		}
 
-			if (entry.type === "session_info") {
-				name = typeof entry.name === "string" ? entry.name.trim() || undefined : undefined;
-				continue;
-			}
-
-			if (preview === undefined && entry.type === "message") {
-				const text = userMessageText(entry.message);
-				if (text) preview = toPreview(text);
-			}
+		if (preview === undefined && entry.type === "message") {
+			const text = userMessageText(entry.message);
+			if (text) preview = toPreview(text);
 		}
 	}
 
 	if (id === undefined) return null;
-	return { filePath, id, name, preview, lastActivity };
+	return { filePath, id, name, preview, lastActivity, lastEntryId };
+}
+
+/** The row label: pi's display name when it has one, otherwise the identifier. */
+export function sessionLabel(summary: SessionSummary): string {
+	return summary.name ?? summary.id;
+}
+
+/**
+ * Records a display name the way pi does: one appended `session_info` entry,
+ * chained onto the last entry the file already has. Existing lines are never
+ * rewritten, so a concurrent pi process cannot lose data.
+ */
+export async function appendSessionName(filePath: string, name: string): Promise<void> {
+	const windows = await readWindows(filePath);
+	if (!windows) throw new Error(`Cannot read session file: ${filePath}`);
+
+	const trimmed = name.replace(/[\r\n]+/g, " ").trim();
+	if (!trimmed) throw new Error("Session name cannot be empty");
+
+	let lastEntryId: string | undefined;
+	for (const entry of entriesOf(windows)) {
+		if (typeof entry.id === "string") lastEntryId = entry.id;
+	}
+
+	let entryId = randomUUID().slice(0, 8);
+	while (entryId === lastEntryId) entryId = randomUUID().slice(0, 8);
+
+	const entry = {
+		type: "session_info",
+		id: entryId,
+		parentId: lastEntryId ?? null,
+		timestamp: new Date().toISOString(),
+		name: trimmed,
+	};
+
+	const separator = windows.endsWithNewline ? "" : "\n";
+	await appendFile(filePath, `${separator}${JSON.stringify(entry)}\n`, "utf8");
 }
 
 async function readOne(filePath: string): Promise<SessionSummary | null> {

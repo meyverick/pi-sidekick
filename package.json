@@ -46,6 +46,16 @@
         "title": "Open Session"
       },
       {
+        "command": "pi.session.rename",
+        "title": "Rename Session",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "pi.extension.install",
+        "title": "Install Pi Package...",
+        "icon": "$(plus)"
+      },
+      {
         "command": "pi.extension.update",
         "title": "Update",
         "icon": "$(sync)"
@@ -65,6 +75,16 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "pi.extension.install",
+          "when": "view == pi.extensionsView && viewItem == piScopeGroup",
+          "group": "inline"
+        },
+        {
+          "command": "pi.session.rename",
+          "when": "view == pi.sessionsView && viewItem == piSessionItem",
+          "group": "1_modification"
+        },
         {
           "command": "pi.extension.update",
           "when": "view == pi.extensionsView && viewItem == piPackageItem",
