@@ -74,6 +74,8 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 	context.subscriptions.push(
 		terminals,
 		sessions,
+		extensions,
+		config,
 		updates,
 		sessionsView,
 		extensionsView,

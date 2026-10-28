@@ -27,6 +27,32 @@ function parse(version: string): { parts: number[]; prerelease: string | undefin
 	};
 }
 
+function comparePrerelease(a: string, b: string): number {
+	const left = a.split(".");
+	const right = b.split(".");
+	const length = Math.max(left.length, right.length);
+
+	for (let index = 0; index < length; index += 1) {
+		const l = left[index];
+		const r = right[index];
+		// SemVer 2.0.0 §11.4: a set with fewer identifiers has lower precedence.
+		if (l === undefined) return -1;
+		if (r === undefined) return 1;
+
+		const lNumeric = /^\d+$/.test(l);
+		const rNumeric = /^\d+$/.test(r);
+		if (lNumeric && rNumeric) {
+			const difference = Number(l) - Number(r);
+			if (difference !== 0) return difference < 0 ? -1 : 1;
+			continue;
+		}
+		if (lNumeric) return -1;
+		if (rNumeric) return 1;
+		if (l !== r) return l < r ? -1 : 1;
+	}
+	return 0;
+}
+
 /** Negative when `a` is older than `b`. A release outranks its prereleases. */
 export function compareVersions(a: string, b: string): number {
 	const left = parse(a);
@@ -41,7 +67,7 @@ export function compareVersions(a: string, b: string): number {
 	if (left.prerelease === right.prerelease) return 0;
 	if (left.prerelease === undefined) return 1;
 	if (right.prerelease === undefined) return -1;
-	return left.prerelease < right.prerelease ? -1 : 1;
+	return comparePrerelease(left.prerelease, right.prerelease);
 }
 
 /** `npm:@scope/name@1.2.3` -> `@scope/name`; other sources have no registry entry. */
@@ -90,14 +116,27 @@ export function registryPackageUrl(packageName: string): string {
 	return `https://registry.npmjs.org/${packageName.startsWith("@") ? packageName.replace("/", "%2F") : packageName}/latest`;
 }
 
-type FetchLike = (url: string, init?: { signal?: AbortSignal }) => Promise<{ ok: boolean; json(): Promise<unknown> }>;
+type FetchLike = (
+	url: string,
+	init?: { signal?: AbortSignal; headers?: Record<string, string> },
+) => Promise<{ ok: boolean; json(): Promise<unknown>; body?: { cancel?(): Promise<void> } | null }>;
 
-/** Reads the registry's `latest` tag, returning undefined on any failure. */
+/**
+ * Reads the registry's `latest` tag, returning undefined on any failure. The
+ * abbreviated metadata type keeps the response to the fields this needs.
+ */
 export function createRegistryFetcher(fetchImpl: FetchLike, timeoutMs = 5000): FetchLatest {
 	return async (packageName) => {
 		try {
-			const response = await fetchImpl(registryPackageUrl(packageName), { signal: AbortSignal.timeout(timeoutMs) });
-			if (!response.ok) return undefined;
+			const response = await fetchImpl(registryPackageUrl(packageName), {
+				signal: AbortSignal.timeout(timeoutMs),
+				headers: { Accept: "application/vnd.npm.install-v1+json" },
+			});
+			if (!response.ok) {
+				// Nothing will read this body; release the socket.
+				await response.body?.cancel?.();
+				return undefined;
+			}
 			const body = await response.json();
 			return parseInstalledVersion(body);
 		} catch {
@@ -139,21 +178,36 @@ export async function findUpdates(
 ): Promise<Map<string, UpdateInfo>> {
 	const readVersion = options.readVersion ?? readInstalledVersion;
 	const updates = new Map<string, UpdateInfo>();
-	const candidates = entries.filter((entry) => entry.kind === "package" && npmNameOf(entry.source) !== undefined);
 
-	await forEachLimited(candidates, REGISTRY_CONCURRENCY, async (entry) => {
+	// A package installed in both scopes is one registry question.
+	const lookups = new Map<string, Promise<string | undefined>>();
+	const fetchOnce = (name: string): Promise<string | undefined> => {
+		const pending = lookups.get(name);
+		if (pending) return pending;
+		const created = options.fetchLatest(name);
+		lookups.set(name, created);
+		return created;
+	};
+
+	const candidates: { entry: PiPackageEntry; name: string; manifest: string }[] = [];
+	for (const entry of entries) {
+		if (entry.kind !== "package") continue;
 		const name = npmNameOf(entry.source);
+		if (!name) continue;
 		const manifest = installedManifestPath(entry, { agentDir: options.agentDir, cwd: options.cwd });
-		if (!name || !manifest) return;
+		if (!manifest) continue;
+		candidates.push({ entry, name, manifest });
+	}
 
+	await forEachLimited(candidates, REGISTRY_CONCURRENCY, async ({ entry, name, manifest }) => {
 		const installed = await readVersion(manifest);
 		if (!installed) return;
 
-		const latest = await options.fetchLatest(name);
+		const latest = await fetchOnce(name);
 		if (!latest) return;
 		if (compareVersions(installed, latest) >= 0) return;
 
-		updates.set(`${entry.scope}:${entry.source}`, { installed, latest });
+		updates.set(updateKey(entry.scope, entry.source), { installed, latest });
 	});
 
 	return updates;

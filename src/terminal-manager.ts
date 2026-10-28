@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { basename } from "node:path";
 import { sessionArgs } from "./pi/commands";
 import type { PiExecutableResolver } from "./pi/executable";
 
@@ -7,6 +8,17 @@ export interface OpenSessionInput {
 	label: string;
 	/** Absolute path of the session file to resume; omit to start a new session. */
 	sessionFile?: string;
+}
+
+function sessionFileFrom(args: readonly string[]): string | undefined {
+	const index = args.indexOf("--session");
+	return index === -1 ? undefined : args[index + 1];
+}
+
+/** A renamed binary is not detected; `pi` is what this extension launches. */
+function isPiShell(shellPath: string | undefined): boolean {
+	if (!shellPath) return false;
+	return basename(shellPath).replace(/\.(exe|cmd|bat)$/i, "") === "pi";
 }
 
 /**
@@ -32,12 +44,16 @@ export class SessionTerminalManager implements vscode.Disposable {
 	 */
 	private adoptExistingTerminals(): void {
 		for (const terminal of vscode.window.terminals) {
+			if (terminal.exitStatus !== undefined) continue;
+
 			const options = terminal.creationOptions as vscode.TerminalOptions;
 			const args = options?.shellArgs;
-			if (!Array.isArray(args)) continue;
-			const index = args.indexOf("--session");
-			const sessionFile = index === -1 ? undefined : args[index + 1];
-			if (sessionFile) this.terminals.set(terminal, sessionFile);
+			const sessionFile = Array.isArray(args) ? sessionFileFrom(args) : undefined;
+			if (sessionFile) {
+				this.terminals.set(terminal, sessionFile);
+				continue;
+			}
+			if (isPiShell(options?.shellPath)) this.terminals.set(terminal, undefined);
 		}
 	}
 
@@ -56,10 +72,10 @@ export class SessionTerminalManager implements vscode.Disposable {
 		terminal.show(false);
 	}
 
-	/** True when this window already runs that exact session file. */
+	/** True when this window still runs that exact session file. */
 	isSessionOpen(sessionFile: string): boolean {
-		for (const tracked of this.terminals.values()) {
-			if (tracked === sessionFile) return true;
+		for (const [terminal, tracked] of this.terminals) {
+			if (tracked === sessionFile && terminal.exitStatus === undefined) return true;
 		}
 		return false;
 	}
@@ -75,6 +91,7 @@ export class SessionTerminalManager implements vscode.Disposable {
 	/** Best effort: a terminal that already exited must not fail the caller. */
 	reloadSessions(): void {
 		for (const terminal of this.terminals.keys()) {
+			if (terminal.exitStatus !== undefined) continue;
 			try {
 				terminal.sendText("/reload", true);
 			} catch {

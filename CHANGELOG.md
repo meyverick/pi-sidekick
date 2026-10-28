@@ -25,6 +25,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a check, and cap registry reads at six in flight.
 - Read pi's settings once per Pi Extensions refresh instead of once per scope
   group.
+- Run pi CLI commands with per-command execution budgets, terminate the whole
+  process group on timeout, and decode child output once instead of
+  re-concatenating every chunk.
+- Read only the tail of a session file to rename it, and skip JSON parsing of
+  records the summary no longer needs.
+- Probe PATH candidates concurrently, share one executable probe between
+  concurrent callers, and request abbreviated npm registry metadata while
+  releasing rejected response bodies.
+
+### Fixed
+
+- Order SemVer prerelease identifiers numerically, so `1.4.0-beta.2` ranks below
+  `1.4.0-beta.10`.
+- Allow renaming a session whose terminal process has exited, and keep a
+  reloaded new-session terminal counted as running for the update guard.
+- Dispose the Extensions and Config view emitters when the extension
+  deactivates.
 
 ## 0.1.0 - 2026-10-13
 

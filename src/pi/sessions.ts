@@ -1,7 +1,7 @@
 import { open, readdir, stat } from "node:fs/promises";
 import { appendFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { dirname, join } from "node:path";
+import { join, sep } from "node:path";
 
 /**
  * Reads pi session files without loading them. A transcript can be tens of
@@ -107,6 +107,49 @@ function alignTail(raw: Buffer): Buffer {
 	return newline === -1 ? Buffer.alloc(0) : raw.subarray(newline + 1);
 }
 
+/** A head window can end inside a record; parsing that fragment is wasted work. */
+function trimIncompleteTailLine(head: string): string {
+	if (head.endsWith("\n")) return head;
+	const cut = head.lastIndexOf("\n");
+	return cut === -1 ? head : head.slice(0, cut + 1);
+}
+
+const MAX_REVERSE_LINES = 32;
+
+/** Identifier of the last complete record, found from the end of the text. */
+export function findLastEntryId(text: string): string | undefined {
+	let end = text.length;
+	let attempts = 0;
+	while (end > 0 && attempts < MAX_REVERSE_LINES) {
+		const start = text.lastIndexOf("\n", end - 1) + 1;
+		const line = text.slice(start, end).trim();
+		end = start - 1;
+		if (!line) continue;
+		attempts += 1;
+		try {
+			const record = asRecord(JSON.parse(line));
+			if (record && typeof record.id === "string") return record.id;
+		} catch {
+			// A partially written trailing line: keep scanning backwards.
+		}
+	}
+	return undefined;
+}
+
+/** Index-based line walk. Returns false when the visitor asks to stop. */
+function scanLines(text: string, visit: (line: string) => boolean): boolean {
+	let position = 0;
+	while (position < text.length) {
+		const newline = text.indexOf("\n", position);
+		const end = newline === -1 ? text.length : newline;
+		const line = text.slice(position, end).trim();
+		if (line && !visit(line)) return false;
+		if (newline === -1) break;
+		position = newline + 1;
+	}
+	return true;
+}
+
 interface WindowText {
 	head: string;
 	tail: string;
@@ -130,27 +173,12 @@ async function readWindows(filePath: string): Promise<WindowText | undefined> {
 		const tailStart = size - TAIL_BYTES;
 		const rawTail = await readFully(handle, Buffer.allocUnsafe(TAIL_BYTES + 1), tailStart - 1);
 		return {
-			head: head.toString("utf8"),
+			head: trimIncompleteTailLine(head.toString("utf8")),
 			tail: alignTail(rawTail).toString("utf8"),
 			endsWithNewline: rawTail[rawTail.length - 1] === 0x0a,
 		};
 	} finally {
 		await handle.close();
-	}
-}
-
-function* entriesOf(windows: WindowText): Generator<JsonRecord> {
-	for (const text of [windows.head, windows.tail]) {
-		for (const line of text.split("\n")) {
-			if (!line.trim()) continue;
-			let entry: JsonRecord | undefined;
-			try {
-				entry = asRecord(JSON.parse(line));
-			} catch {
-				continue;
-			}
-			if (entry) yield entry;
-		}
 	}
 }
 
@@ -167,29 +195,48 @@ export async function readSessionSummary(filePath: string, lastActivity: number)
 	let id: string | undefined;
 	let name: string | undefined;
 	let preview: string | undefined;
-	let lastEntryId: string | undefined;
+	let rejected = false;
 
-	for (const entry of entriesOf(windows)) {
-		if (typeof entry.id === "string") lastEntryId = entry.id;
+	const visit = (line: string): boolean => {
+		// Both fields that need scanning are known: only name records still matter.
+		if (id !== undefined && preview !== undefined && !line.includes('"session_info"')) return true;
+
+		let entry: JsonRecord | undefined;
+		try {
+			entry = asRecord(JSON.parse(line));
+		} catch {
+			return true;
+		}
+		if (!entry) return true;
 
 		if (id === undefined) {
-			if (entry.type !== "session" || typeof entry.id !== "string") return null;
+			if (entry.type !== "session" || typeof entry.id !== "string") {
+				rejected = true;
+				return false;
+			}
 			id = entry.id;
-			continue;
+			return true;
 		}
 
 		if (entry.type === "session_info") {
 			name = typeof entry.name === "string" ? entry.name.trim() || undefined : undefined;
-			continue;
+			return true;
 		}
 
 		if (preview === undefined && entry.type === "message") {
 			const text = userMessageText(entry.message);
 			if (text) preview = toPreview(text);
 		}
-	}
+		return true;
+	};
 
-	if (id === undefined) return null;
+	for (const text of [windows.head, windows.tail]) {
+		if (!scanLines(text, visit)) break;
+	}
+	if (rejected || id === undefined) return null;
+
+	// Resolved separately so the forward scan can skip records it no longer needs.
+	const lastEntryId = findLastEntryId(windows.tail) ?? findLastEntryId(windows.head);
 	return { filePath, id, name, preview, lastActivity, lastEntryId };
 }
 
@@ -198,21 +245,60 @@ export function sessionLabel(summary: SessionSummary): string {
 	return summary.name ?? summary.id;
 }
 
+interface TailWindow {
+	text: string;
+	endsWithNewline: boolean;
+	wholeFile: boolean;
+}
+
+/** Reads only the end of the file: a rename needs the last record, not the transcript. */
+async function readTailWindow(filePath: string): Promise<TailWindow> {
+	const handle = await open(filePath, "r");
+	try {
+		const { size } = await handle.stat();
+		if (size <= TAIL_BYTES + 1) {
+			const buffer = size === 0 ? Buffer.alloc(0) : await readFully(handle, Buffer.allocUnsafe(size), 0);
+			return {
+				text: buffer.toString("utf8"),
+				endsWithNewline: buffer.length === 0 || buffer[buffer.length - 1] === 0x0a,
+				wholeFile: true,
+			};
+		}
+		const raw = await readFully(handle, Buffer.allocUnsafe(TAIL_BYTES + 1), size - TAIL_BYTES - 1);
+		return {
+			text: alignTail(raw).toString("utf8"),
+			endsWithNewline: raw[raw.length - 1] === 0x0a,
+			wholeFile: false,
+		};
+	} finally {
+		await handle.close();
+	}
+}
+
+async function readHeadText(filePath: string): Promise<string> {
+	const handle = await open(filePath, "r");
+	try {
+		const buffer = await readFully(handle, Buffer.allocUnsafe(HEAD_BYTES), 0);
+		return trimIncompleteTailLine(buffer.toString("utf8"));
+	} finally {
+		await handle.close();
+	}
+}
+
 /**
  * Records a display name the way pi does: one appended `session_info` entry,
  * chained onto the last entry the file already has. Existing lines are never
  * rewritten, so a concurrent pi process cannot lose data.
  */
 export async function appendSessionName(filePath: string, name: string): Promise<void> {
-	const windows = await readWindows(filePath);
-	if (!windows) throw new Error(`Cannot read session file: ${filePath}`);
-
 	const trimmed = name.replace(/[\r\n]+/g, " ").trim();
 	if (!trimmed) throw new Error("Session name cannot be empty");
 
-	let lastEntryId: string | undefined;
-	for (const entry of entriesOf(windows)) {
-		if (typeof entry.id === "string") lastEntryId = entry.id;
+	const tail = await readTailWindow(filePath);
+	let lastEntryId = findLastEntryId(tail.text);
+	if (!lastEntryId && !tail.wholeFile) {
+		// A single oversized trailing record can leave no complete line in the tail.
+		lastEntryId = findLastEntryId(await readHeadText(filePath));
 	}
 
 	let entryId = randomUUID().slice(0, 8);
@@ -226,7 +312,7 @@ export async function appendSessionName(filePath: string, name: string): Promise
 		name: trimmed,
 	};
 
-	const separator = windows.endsWithNewline ? "" : "\n";
+	const separator = tail.endsWithNewline ? "" : "\n";
 	await appendFile(filePath, `${separator}${JSON.stringify(entry)}\n`, "utf8");
 }
 
@@ -266,19 +352,23 @@ export async function listSessions(sessionDir: string, options: ListSessionsOpti
 
 	if (options.cache) {
 		const present = new Set(names);
+		const base = sessionDir.endsWith(sep) ? sessionDir : `${sessionDir}${sep}`;
 		for (const key of options.cache.keys()) {
-			if (dirname(key) === sessionDir && !present.has(key)) options.cache.delete(key);
+			if (key.startsWith(base) && !present.has(key)) options.cache.delete(key);
 		}
 	}
 
 	const summaries: SessionSummary[] = [];
-	for (let index = 0; index < names.length; index += READ_CONCURRENCY) {
-		const chunk = names.slice(index, index + READ_CONCURRENCY);
-		const results = await Promise.all(chunk.map((filePath) => readOne(filePath, options)));
-		for (const result of results) {
+	let next = 0;
+	const workers = Array.from({ length: Math.min(READ_CONCURRENCY, names.length) }, async () => {
+		while (next < names.length) {
+			const filePath = names[next];
+			next += 1;
+			const result = await readOne(filePath, options);
 			if (result) summaries.push(result);
 		}
-	}
+	});
+	await Promise.all(workers);
 
 	return summaries.sort((a, b) => b.lastActivity - a.lastActivity);
 }

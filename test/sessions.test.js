@@ -4,7 +4,13 @@ const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 
-const { appendSessionName, listSessions, readSessionSummary, sessionLabel } = require("../dist/pi/sessions.js");
+const {
+	appendSessionName,
+	findLastEntryId,
+	listSessions,
+	readSessionSummary,
+	sessionLabel,
+} = require("../dist/pi/sessions.js");
 
 const HEAD = 64 * 1024;
 const TAIL = 64 * 1024;
@@ -432,3 +438,54 @@ test("a removed session is dropped from the listing and the cache", async () => 
 	}
 });
 
+
+test("finds the last entry id from the end of the text", () => {
+	const text = `${HEADER}${message("first")}{"type":"session_info","id":"abc12345","name":"x"}\n`;
+	assert.equal(findLastEntryId(text), "abc12345");
+	assert.equal(findLastEntryId(HEADER), "01a17edb-6cd3-736c-9bac-386cdba1da73");
+	assert.equal(findLastEntryId(""), undefined);
+	assert.equal(findLastEntryId('{"type":"session","id":"trunc'), undefined);
+});
+
+test("renaming a large session chains onto its last entry and preserves the head", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const filler = "z".repeat(1000);
+		const lines = [HEADER];
+		for (let index = 0; index < 400; index += 1) {
+			lines.push(JSON.stringify({ type: "message", id: `m${index}`, message: { role: "assistant", content: filler } }));
+		}
+		const file = join(dir, "large-rename.jsonl");
+		const before = `${lines.join("\n")}\n`;
+		writeFileSync(file, before);
+		assert.ok(before.length > 320 * 1024, "fixture must exceed both windows");
+
+		await appendSessionName(file, "after-large");
+
+		const after = require("node:fs").readFileSync(file, "utf8");
+		assert.ok(after.startsWith(before), "existing bytes must be untouched");
+
+		const appended = JSON.parse(after.trim().split("\n").at(-1));
+		assert.equal(appended.name, "after-large");
+		assert.equal(appended.parentId, "m399", "chained onto the file's last entry");
+
+		const summary = await readSessionSummary(file, 1);
+		assert.equal(summary.name, "after-large");
+		assert.equal(summary.lastEntryId, appended.id);
+	} finally {
+		cleanup();
+	}
+});
+
+test("lists more files than the worker limit without dropping any", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		for (let index = 0; index < 40; index += 1) {
+			writeFileSync(join(dir, `s${index}.jsonl`), HEADER + message(`prompt ${index}`));
+		}
+		const sessions = await listSessions(dir);
+		assert.equal(sessions.length, 40);
+	} finally {
+		cleanup();
+	}
+});

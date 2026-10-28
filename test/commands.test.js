@@ -1,5 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { existsSync, mkdtempSync, rmSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
 
 const {
 	installArgs,
@@ -10,8 +13,10 @@ const {
 } = require("../dist/pi/commands.js");
 const {
 	findOnPath,
+	MUTATING_TIMEOUT_MS,
 	PiExecutableNotFoundError,
 	PiExecutableResolver,
+	PROBE_TIMEOUT_MS,
 	runPi,
 } = require("../dist/pi/executable.js");
 
@@ -189,4 +194,95 @@ test("runPi returns stdout on success and pi's stderr on failure", async () => {
 			return true;
 		},
 	);
+});
+
+test("probes and mutations use different budgets", () => {
+	assert.equal(PROBE_TIMEOUT_MS, 5_000);
+	assert.equal(MUTATING_TIMEOUT_MS, 600_000);
+});
+
+test("a hung command is terminated together with its children", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-timeout-"));
+	const marker = join(dir, "survived");
+	try {
+		await assert.rejects(
+			() => runPi("/bin/sh", ["-c", `( sleep 1; touch '${marker}' )`], undefined, 100),
+			/timed out/,
+		);
+		await new Promise((resolve) => setTimeout(resolve, 1500));
+		assert.equal(existsSync(marker), false, "the grandchild must not outlive the timeout");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("multi-byte output survives chunk boundaries", async () => {
+	const out = await runPi("/bin/sh", ["-c", "printf 'é%.0s' $(seq 1 200000)"]);
+	assert.equal(out.length, 200000);
+	assert.equal(out, "é".repeat(200000));
+});
+
+test("output beyond the cap is truncated, not buffered", async () => {
+	const out = await runPi(process.execPath, ["-e", 'process.stdout.write("x".repeat(1500000))']);
+	assert.equal(out.length, 1024 * 1024);
+});
+
+test("parallel PATH probing keeps PATH precedence", async () => {
+	const calls = [];
+	const found = await findOnPath("pi", "/a:/b:/c", async (candidate) => {
+		calls.push(candidate);
+		return candidate === "/a/pi" || candidate === "/b/pi";
+	});
+	assert.equal(found, "/a/pi");
+	assert.equal(calls.length, 3, "every candidate is probed in one pass");
+});
+
+test("overlapping cold resolves share one probe", async () => {
+	let shellCalls = 0;
+	let release;
+	const gate = new Promise((resolve) => {
+		release = resolve;
+	});
+	const resolver = new PiExecutableResolver({
+		env: { PATH: "" },
+		platform: "darwin",
+		exists: async (candidate) => candidate === "/usr/local/bin/pi",
+		runShell: async () => {
+			shellCalls += 1;
+			await gate;
+			return "/usr/local/bin/pi";
+		},
+	});
+
+	const first = resolver.resolve("");
+	const second = resolver.resolve("");
+	release();
+	assert.deepEqual(await Promise.all([first, second]), ["/usr/local/bin/pi", "/usr/local/bin/pi"]);
+	assert.equal(shellCalls, 1);
+});
+
+test("a probe that lands after invalidate is not cached", async () => {
+	let release;
+	const gate = new Promise((resolve) => {
+		release = resolve;
+	});
+	let shellCalls = 0;
+	const resolver = new PiExecutableResolver({
+		env: { PATH: "" },
+		platform: "darwin",
+		exists: async (candidate) => candidate === "/usr/local/bin/pi" || candidate === "/other/pi",
+		runShell: async () => {
+			shellCalls += 1;
+			await gate;
+			return "/usr/local/bin/pi";
+		},
+	});
+
+	const stale = resolver.resolve("");
+	resolver.invalidate();
+	release();
+	assert.equal(await stale, "/usr/local/bin/pi");
+
+	assert.equal(await resolver.resolve("/other/pi"), "/other/pi", "the stale result must not win");
+	assert.equal(shellCalls, 1);
 });

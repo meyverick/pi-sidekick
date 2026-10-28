@@ -46,7 +46,7 @@ function loadInstalledPackages(): Promise<PiPackageEntry[]> {
 }
 
 /** Installed pi packages, grouped by the scope they were installed in. */
-export class ExtensionsTreeProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
+export class ExtensionsTreeProvider implements vscode.TreeDataProvider<vscode.TreeItem>, vscode.Disposable {
 	private readonly emitter = new vscode.EventEmitter<void>();
 	readonly onDidChangeTreeData = this.emitter.event;
 
@@ -56,6 +56,11 @@ export class ExtensionsTreeProvider implements vscode.TreeDataProvider<vscode.Tr
 		private readonly updates: UpdateStatus,
 		private readonly loadPackages: PackageLoader = loadInstalledPackages,
 	) {}
+
+	dispose(): void {
+		this.loaded = undefined;
+		this.emitter.dispose();
+	}
 
 	refresh(): void {
 		this.loaded = undefined;

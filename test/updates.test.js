@@ -289,3 +289,50 @@ test("a check that finishes after dispose does not fire", async (t) => {
 	assert.equal(fired, 0, "a disposed service must not publish a late result");
 });
 
+
+test("prerelease identifiers compare by number, not by string", () => {
+	assert.ok(compareVersions("1.4.0-beta.2", "1.4.0-beta.10") < 0);
+	assert.ok(compareVersions("1.4.0-beta.10", "1.4.0-beta.2") > 0);
+	assert.equal(compareVersions("1.4.0-beta.10", "1.4.0-beta.10"), 0);
+});
+
+test("prerelease ordering follows SemVer precedence", () => {
+	assert.ok(compareVersions("1.0.0-alpha", "1.0.0-alpha.1") < 0, "fewer identifiers rank lower");
+	assert.ok(compareVersions("1.0.0-1", "1.0.0-alpha") < 0, "numeric ranks below alphanumeric");
+	assert.ok(compareVersions("1.0.0-alpha", "1.0.0") < 0, "release outranks prerelease");
+});
+
+test("one package in both scopes asks the registry once", async () => {
+	const asked = [];
+	const entries = [
+		{ source: "npm:shared", scope: "workspace", kind: "package" },
+		{ source: "npm:shared", scope: "global", kind: "package" },
+		{ source: "npm:other", scope: "global", kind: "package" },
+	];
+	const updates = await findUpdates(entries, {
+		agentDir: "/agent",
+		cwd: "/ws",
+		fetchLatest: async (name) => {
+			asked.push(name);
+			return "2.0.0";
+		},
+		readVersion: async () => "1.0.0",
+	});
+
+	assert.deepEqual(asked.sort(), ["other", "shared"], "shared is fetched once");
+	assert.equal(updates.size, 3, "each scope still reports its own row");
+});
+
+test("the registry request asks for abbreviated metadata and releases rejected bodies", async () => {
+	let seen;
+	let cancelled = false;
+	const fetchLatest = createRegistryFetcher(async (url, init) => {
+		seen = { url, accept: init.headers.Accept };
+		return { ok: false, body: { cancel: async () => { cancelled = true; } } };
+	});
+
+	assert.equal(await fetchLatest("@scope/tool"), undefined);
+	assert.equal(seen.url, "https://registry.npmjs.org/@scope%2Ftool/latest");
+	assert.equal(seen.accept, "application/vnd.npm.install-v1+json");
+	assert.equal(cancelled, true);
+});

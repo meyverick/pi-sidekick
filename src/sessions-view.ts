@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import { existsSync } from "node:fs";
+import { dirname } from "node:path";
 import { messageOf } from "./errors";
 import { getAgentDir, getGlobalSettingsPath, getWorkspaceSessionDir } from "./pi/paths";
 import {
@@ -133,25 +134,40 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.Tree
 		}
 
 		const settings = await readSettingsFile(getGlobalSettingsPath(getAgentDir()));
-		const sessionDirs: string[] = [];
-		const rows: SessionRow[] = [];
 
+		// Several folders can resolve to one directory through a sessionDir override,
+		// so the directory is the unit of work, not the folder.
+		const targets = new Map<string, { cwd: string; folderName: string }>();
 		for (const folder of folders) {
 			const cwd = folder.uri.fsPath;
 			const sessionDir = getWorkspaceSessionDir({ cwd, settingsSessionDir: settings?.sessionDir });
-			sessionDirs.push(sessionDir);
-			for (const summary of await listSessions(sessionDir, {
-				cache: this.cache,
-				readSummary: this.readSummary,
-			})) {
-				rows.push({ summary, cwd, folderName: folder.name });
-			}
+			if (!targets.has(sessionDir)) targets.set(sessionDir, { cwd, folderName: folder.name });
 		}
 
-		this.ensureWatchers(sessionDirs);
+		this.pruneCache([...targets.keys()]);
+
+		const rows: SessionRow[] = [];
+		await Promise.all(
+			[...targets].map(async ([sessionDir, owner]) => {
+				const sessions = await listSessions(sessionDir, { cache: this.cache, readSummary: this.readSummary });
+				for (const summary of sessions) {
+					rows.push({ summary, cwd: owner.cwd, folderName: owner.folderName });
+				}
+			}),
+		);
+
+		this.ensureWatchers([...targets.keys()]);
 		rows.sort((a, b) => b.summary.lastActivity - a.summary.lastActivity);
 		const multipleFolders = folders.length > 1;
 		return rows.map((row) => new SessionItem(row.summary, row.cwd, row.folderName, multipleFolders));
+	}
+
+	/** Drops summaries whose directory no longer belongs to the workspace. */
+	private pruneCache(seenDirs: readonly string[]): void {
+		const keep = new Set(seenDirs);
+		for (const key of [...this.cache.keys()]) {
+			if (!keep.has(dirname(key))) this.cache.delete(key);
+		}
 	}
 
 	dispose(): void {
@@ -166,16 +182,17 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.Tree
 	private ensureWatchers(dirs: string[]): void {
 		// A watcher created before its folder exists never fires, so the folder's
 		// presence is part of the identity that decides whether to rebuild.
-		const key = dirs.map((dir) => `${dir}:${existsSync(dir)}`).join("|");
+		const infos = dirs.map((dir) => ({ dir, exists: existsSync(dir) }));
+		const key = infos.map((info) => `${info.dir}:${info.exists}`).join("|");
 		if (key === this.watchedKey) return;
 
 		this.disposeWatchers();
 		this.watchedKey = key;
 
-		for (const dir of dirs) {
-			if (!existsSync(dir)) continue;
+		for (const info of infos) {
+			if (!info.exists) continue;
 			const watcher = vscode.workspace.createFileSystemWatcher(
-				new vscode.RelativePattern(vscode.Uri.file(dir), "*.jsonl"),
+				new vscode.RelativePattern(vscode.Uri.file(info.dir), "*.jsonl"),
 			);
 			const schedule = (): void => this.scheduleRefresh();
 			watcher.onDidChange(schedule);

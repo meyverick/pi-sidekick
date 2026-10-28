@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { messageOf } from "./errors";
-import { runPi, type PiExecutableResolver } from "./pi/executable";
+import { runPi, PROBE_TIMEOUT_MS, type PiExecutableResolver } from "./pi/executable";
 import { getAgentDir, getGlobalSettingsPath, getWorkspaceSettingsPath } from "./pi/paths";
 import { listPackages, type PiPackageEntry } from "./pi/settings";
 import type { SessionTerminalManager } from "./terminal-manager";
@@ -57,7 +57,8 @@ export class UpdateService implements UpdateStatus, vscode.Disposable {
 	constructor(private readonly deps: UpdateServiceDeps) {
 		this.fetchLatest = deps.fetchLatest ?? createRegistryFetcher(globalThis.fetch.bind(globalThis));
 		this.readPiVersion =
-			deps.readPiVersion ?? (async (executable) => parseVersionOutput(await runPi(executable, ["--version"])));
+			deps.readPiVersion ??
+			(async (executable) => parseVersionOutput(await runPi(executable, ["--version"], undefined, PROBE_TIMEOUT_MS)));
 	}
 
 	get pi(): UpdateInfo | undefined {

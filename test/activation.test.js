@@ -25,15 +25,20 @@ function createFakeVscode(state) {
 	class EventEmitter {
 		constructor() {
 			this.listeners = [];
+			this.disposed = false;
 			this.event = (listener) => {
 				this.listeners.push(listener);
 				return { dispose: () => {} };
 			};
 		}
 		fire(value) {
+			if (this.disposed) throw new Error("emitter disposed");
 			for (const listener of this.listeners) listener(value);
 		}
-		dispose() {}
+		dispose() {
+			this.disposed = true;
+			this.listeners = [];
+		}
 	}
 
 	class TreeItem {
@@ -935,3 +940,115 @@ test("the extensions view reads the inventory once per refresh", async (t) => {
 	assert.equal(loads, 2, "a refresh must read the inventory again");
 });
 
+
+test("folders sharing one session directory produce a single row", async (t) => {
+	const first = mkdtempSync(join(tmpdir(), "pi-ws-a-"));
+	const second = mkdtempSync(join(tmpdir(), "pi-ws-b-"));
+	setup(t, { workspacePath: first });
+
+	const state = {
+		workspaceFolders: [
+			{ name: "first", uri: { fsPath: first } },
+			{ name: "second", uri: { fsPath: second } },
+		],
+		executablePath: "/fake/pi",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	activateFake(extension);
+
+	const provider = state.views[0].options.treeDataProvider;
+	const items = await provider.getChildren();
+	assert.equal(items.length, 1, "a shared session directory must not duplicate rows");
+	assert.equal(new Set(items.map((item) => item.id)).size, 1);
+	assert.match(items[0].description, /first/, "the first folder owns the row label");
+});
+
+test("a session whose terminal process exited can be renamed", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { sessionsDir } = setup(t, { workspacePath });
+	const sessionFile = join(sessionsDir, "s.jsonl");
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+		inputBox: "after-exit",
+		windowTerminals: [
+			{ creationOptions: { shellPath: "/usr/local/bin/pi", shellArgs: ["--session", sessionFile] }, exitStatus: { code: 0 } },
+		],
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	activateFake(extension);
+
+	const provider = state.views[0].options.treeDataProvider;
+	const [item] = await provider.getChildren();
+	await state.commands.get("pi.session.rename")(item);
+
+	const lines = readFileSync(sessionFile, "utf8").trim().split("\n");
+	assert.equal(JSON.parse(lines[lines.length - 1]).name, "after-exit");
+});
+
+test("a reloaded new-session terminal still blocks the pi update", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+		windowTerminals: [{ creationOptions: { shellPath: "/usr/local/bin/pi", shellArgs: [] } }],
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	const updates = activateFake(extension, stubUpdates({ installed: "1.0.0", latest: "1.1.0" }));
+
+	await state.commands.get("pi.self.update")();
+
+	assert.equal(state.warnings.length, 1);
+	assert.match(state.warnings[0], /Close the open pi session tabs/);
+	assert.equal(updates.invalidated, 0);
+});
+
+test("a restored terminal that is not pi is left alone", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+		inputBox: "not-blocked",
+		windowTerminals: [{ creationOptions: { shellPath: "/bin/zsh", shellArgs: [] } }],
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	const updates = activateFake(extension, stubUpdates({ installed: "1.0.0", latest: "1.1.0" }));
+
+	await state.commands.get("pi.self.update")();
+
+	assert.equal(state.warnings.length, 0, "a shell tab must not count as a running session");
+	assert.equal(updates.invalidated, 1);
+});
+
+test("disposing the context releases both view providers", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	const context = { subscriptions: [] };
+	extension.activate(context, { updates: stubUpdates() });
+
+	const extensionsProvider = state.views[1].options.treeDataProvider;
+	const configProvider = state.views[2].options.treeDataProvider;
+
+	assert.ok(context.subscriptions.includes(extensionsProvider), "the extensions provider must be registered");
+	assert.ok(context.subscriptions.includes(configProvider), "the config provider must be registered");
+
+	for (const subscription of context.subscriptions) subscription.dispose();
+	assert.throws(() => extensionsProvider.refresh(), /emitter disposed/);
+	assert.throws(() => configProvider.refresh(), /emitter disposed/);
+});

@@ -19,9 +19,13 @@ export class ConfigItem extends vscode.TreeItem {
 }
 
 /** pi's configuration folder, browsable as a read-only file tree. */
-export class ConfigTreeProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
+export class ConfigTreeProvider implements vscode.TreeDataProvider<vscode.TreeItem>, vscode.Disposable {
 	private readonly emitter = new vscode.EventEmitter<void>();
 	readonly onDidChangeTreeData = this.emitter.event;
+
+	dispose(): void {
+		this.emitter.dispose();
+	}
 
 	refresh(): void {
 		this.emitter.fire();
