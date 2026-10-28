@@ -35,3 +35,19 @@ test("the activity bar exposes both views", () => {
 test("the extension declares no runtime dependencies", () => {
 	assert.deepEqual(manifest.dependencies ?? {}, {});
 });
+
+test("the session bridge ships with the extension", () => {
+	const { existsSync, readFileSync } = require("node:fs");
+	const { join } = require("node:path");
+	const root = join(__dirname, "..");
+
+	assert.ok(existsSync(join(root, "bridge", "pi-session-bridge.js")), "the bridge module must exist");
+	assert.ok(existsSync(join(root, "bridge", "package.json")), "the bridge directory must declare ESM");
+
+	const ignore = readFileSync(join(root, ".vscodeignore"), "utf8");
+	const excludesBridge = ignore
+		.split("\n")
+		.map((line) => line.trim())
+		.some((line) => line.length > 0 && line.startsWith("bridge"));
+	assert.equal(excludesBridge, false, "packaging must not drop the bridge");
+});

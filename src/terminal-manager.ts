@@ -1,7 +1,9 @@
 import * as vscode from "vscode";
+import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { sessionArgs } from "./pi/commands";
 import type { PiExecutableResolver } from "./pi/executable";
+import { forgetTerminalReport, readTerminalReport } from "./pi/identity-report";
 
 export interface OpenSessionInput {
 	cwd: string;
@@ -25,13 +27,26 @@ function isPiShell(shellPath: string | undefined): boolean {
  * Opens pi sessions as terminals in the editor area, so they share the tab strip
  * with files, and keeps the set needed to broadcast `/reload`.
  */
+export interface TrackedTerminal {
+	terminalId: string;
+	/** The file the terminal was launched with; the fallback when no report exists. */
+	sessionFile?: string;
+}
+
 export class SessionTerminalManager implements vscode.Disposable {
-	private readonly terminals = new Map<vscode.Terminal, string | undefined>();
+	private readonly terminals = new Map<vscode.Terminal, TrackedTerminal>();
 	private readonly closeListener: vscode.Disposable;
 
-	constructor(private readonly resolver: PiExecutableResolver) {
+	constructor(
+		private readonly resolver: PiExecutableResolver,
+		private readonly identityDir: string,
+		private readonly bridgePath: string,
+	) {
 		this.closeListener = vscode.window.onDidCloseTerminal((terminal) => {
+			const tracked = this.terminals.get(terminal);
+			if (!tracked) return;
 			this.terminals.delete(terminal);
+			forgetTerminalReport(this.identityDir, tracked.terminalId);
 		});
 		this.adoptExistingTerminals();
 	}
@@ -47,35 +62,51 @@ export class SessionTerminalManager implements vscode.Disposable {
 			if (terminal.exitStatus !== undefined) continue;
 
 			const options = terminal.creationOptions as vscode.TerminalOptions;
+			const env = options?.env as Record<string, string | null | undefined> | undefined;
+			const launchedId = env?.PI_VSCODE_TERMINAL_ID ?? undefined;
+			if (launchedId) {
+				const reported = readTerminalReport(this.identityDir, launchedId)?.sessionFile;
+				this.terminals.set(terminal, { terminalId: launchedId, sessionFile: reported });
+				continue;
+			}
+
 			const args = options?.shellArgs;
 			const sessionFile = Array.isArray(args) ? sessionFileFrom(args) : undefined;
 			if (sessionFile) {
-				this.terminals.set(terminal, sessionFile);
+				this.terminals.set(terminal, { terminalId: randomUUID(), sessionFile });
 				continue;
 			}
-			if (isPiShell(options?.shellPath)) this.terminals.set(terminal, undefined);
+			if (isPiShell(options?.shellPath)) this.terminals.set(terminal, { terminalId: randomUUID() });
 		}
+	}
+
+	/** The session this terminal reports it has open, or the one it launched with. */
+	private runningSession(tracked: TrackedTerminal): string | undefined {
+		return readTerminalReport(this.identityDir, tracked.terminalId)?.sessionFile ?? tracked.sessionFile;
 	}
 
 	async open(input: OpenSessionInput): Promise<void> {
 		const executable = await this.resolver.resolve(configuredExecutablePath());
+		const terminalId = randomUUID();
 		// No `name`: VS Code only listens to the shell's title sequence when the
 		// extension leaves the title alone, and pi sets it to the session name.
 		const terminal = vscode.window.createTerminal({
 			shellPath: executable,
-			shellArgs: sessionArgs(input.sessionFile),
+			shellArgs: [...sessionArgs(input.sessionFile), "-e", this.bridgePath],
 			cwd: input.cwd,
 			iconPath: new vscode.ThemeIcon("hubot"),
 			location: vscode.TerminalLocation.Editor,
+			env: { PI_VSCODE_TERMINAL_ID: terminalId, PI_VSCODE_IDENTITY_DIR: this.identityDir },
 		});
-		this.terminals.set(terminal, input.sessionFile);
+		this.terminals.set(terminal, { terminalId, sessionFile: input.sessionFile });
 		terminal.show(false);
 	}
 
 	/** True when this window still runs that exact session file. */
 	isSessionOpen(sessionFile: string): boolean {
 		for (const [terminal, tracked] of this.terminals) {
-			if (tracked === sessionFile && terminal.exitStatus === undefined) return true;
+			if (terminal.exitStatus !== undefined) continue;
+			if (this.runningSession(tracked) === sessionFile) return true;
 		}
 		return false;
 	}

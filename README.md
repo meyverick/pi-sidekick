@@ -41,6 +41,13 @@ Resolution is cached for the window, so the login-shell probe runs at most once.
 
 ## Session lifetime
 
+Each session terminal loads a small bundled pi extension that reports which
+session it currently has open. That report is what the sidebar uses to decide
+whether a session is in use: after `/resume`, `/new`, `/fork`, or `/clone` inside
+a tab, the guard follows the terminal rather than the session it started with.
+If the report is unavailable — pi started with extensions disabled, for example
+— the extension falls back to the session it launched with.
+
 Closing a tab ends that session's pi process: VS Code disposes the terminal and
 closes its pty, which terminates the process tree pi started. The conversation
 is already on disk, so the session stays in the list and one click resumes it;

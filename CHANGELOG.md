@@ -42,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reloaded new-session terminal counted as running for the update guard.
 - Dispose the Extensions and Config view emitters when the extension
   deactivates.
+- Track the session each terminal is actually running instead of the one it was
+  launched with, through a bundled pi extension that reports session switches, so
+  the rename guard follows `/resume`, `/new`, `/fork`, and `/clone`.
 
 ## 0.1.0 - 2026-10-13
 

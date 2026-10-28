@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import { join } from "node:path";
 import { messageOf } from "./errors";
 import { PiExecutableResolver } from "./pi/executable";
 import { ConfigTreeProvider } from "./config-view";
@@ -36,7 +37,9 @@ export interface ActivationOptions {
 
 export function activate(context: vscode.ExtensionContext, options?: ActivationOptions): void {
 	const resolver = new PiExecutableResolver();
-	const terminals = new SessionTerminalManager(resolver);
+	const identityDir = join(context.globalStorageUri.fsPath, "terminal-identity");
+	const bridgePath = join(context.extensionUri.fsPath, "bridge", "pi-session-bridge.js");
+	const terminals = new SessionTerminalManager(resolver, identityDir, bridgePath);
 	const sessions = new SessionsTreeProvider();
 	const updates =
 		options?.updates ??

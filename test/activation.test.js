@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const Module = require("node:module");
-const { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 
@@ -123,11 +123,18 @@ function createFakeVscode(state) {
 					dispose: () => {},
 				};
 			},
-			onDidCloseTerminal: () => ({ dispose: () => {} }),
+			onDidCloseTerminal: (handler) => {
+				state.closeListeners ??= [];
+				state.closeListeners.push(handler);
+				return { dispose: () => {} };
+			},
 			terminals: state.windowTerminals ?? [],
 			createTerminal: (options) => {
 				state.terminals.push(options);
-				return { show: () => {}, sendText: (text) => state.sentText.push(text) };
+				state.terminalObjects ??= [];
+				const terminal = { show: () => {}, sendText: (text) => state.sentText.push(text) };
+				state.terminalObjects.push(terminal);
+				return terminal;
 			},
 			showInformationMessage: async (message) => {
 				state.messages.push(message);
@@ -223,8 +230,20 @@ function stubUpdates(pi, packageLookup = () => undefined) {
 	return stub;
 }
 
-function activateFake(extension, updates = stubUpdates()) {
-	extension.activate({ subscriptions: [] }, { updates });
+function makeContext(root = mkdtempSync(join(tmpdir(), "pi-ext-"))) {
+	return {
+		subscriptions: [],
+		globalStorageUri: { fsPath: join(root, "global") },
+		extensionUri: { fsPath: join(root, "extension") },
+	};
+}
+
+function identityDirFor(root) {
+	return join(root, "global", "terminal-identity");
+}
+
+function activateFake(extension, updates = stubUpdates(), root) {
+	extension.activate(makeContext(root), { updates });
 	return updates;
 }
 
@@ -279,7 +298,7 @@ test("activate registers the views and commands from the manifest", async (t) =>
 	const fake = createFakeVscode(state);
 	const extension = loadExtensionWith(fake);
 
-	const context = { subscriptions: [] };
+	const context = makeContext();
 	extension.activate(context);
 
 	assert.deepEqual(
@@ -354,7 +373,11 @@ test("opening a session launches the editor terminal on the exact file", async (
 	});
 
 	assert.equal(state.terminals.length, 1);
-	assert.deepEqual(state.terminals[0].shellArgs, ["--session", "/tmp/session.jsonl"]);
+	assert.deepEqual(state.terminals[0].shellArgs.slice(0, 2), ["--session", "/tmp/session.jsonl"]);
+	assert.equal(state.terminals[0].shellArgs[2], "-e");
+	assert.match(state.terminals[0].shellArgs[3], /bridge[\\/]pi-session-bridge\.js$/);
+	assert.match(state.terminals[0].env.PI_VSCODE_TERMINAL_ID, /^[0-9a-f-]{36}$/);
+	assert.match(state.terminals[0].env.PI_VSCODE_IDENTITY_DIR, /terminal-identity$/);
 	assert.equal(state.terminals[0].shellPath, fakeBinary);
 	assert.equal(state.terminals[0].location, 2);
 	assert.equal(state.terminals[0].name, undefined, "the title must stay owned by pi, not locked by the extension");
@@ -1039,7 +1062,7 @@ test("disposing the context releases both view providers", async (t) => {
 	};
 	const fake = createFakeVscode(state);
 	const extension = loadExtensionWith(fake);
-	const context = { subscriptions: [] };
+	const context = makeContext();
 	extension.activate(context, { updates: stubUpdates() });
 
 	const extensionsProvider = state.views[1].options.treeDataProvider;
@@ -1051,4 +1074,98 @@ test("disposing the context releases both view providers", async (t) => {
 	for (const subscription of context.subscriptions) subscription.dispose();
 	assert.throws(() => extensionsProvider.refresh(), /emitter disposed/);
 	assert.throws(() => configProvider.refresh(), /emitter disposed/);
+});
+
+function reportSwitch(root, terminalId, sessionFile) {
+	const dir = identityDirFor(root);
+	mkdirSync(dir, { recursive: true });
+	writeFileSync(
+		join(dir, `${terminalId}.json`),
+		JSON.stringify({ terminalId, sessionFile, reason: "resume", updatedAt: new Date().toISOString() }),
+	);
+}
+
+test("switching the session inside a terminal unlocks the one it left", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { root: setupRoot, sessionsDir } = setup(t, { workspacePath });
+	const left = join(sessionsDir, "s.jsonl");
+	const entered = join(sessionsDir, "other.jsonl");
+	writeFileSync(entered, '{"type":"session","version":3,"id":"other","timestamp":"2026-10-27T19:34:31.892Z","cwd":"/w"}\n');
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+		inputBox: "after-switch",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	// The identity directory lives under the extension's storage root.
+	const root = mkdtempSync(join(tmpdir(), "pi-ext-switch-"));
+	activateFake(extension, stubUpdates(), root);
+	void setupRoot;
+
+	await state.commands.get("pi.session.open")({ filePath: left, label: "left", cwd: workspacePath });
+	const terminalId = state.terminals[0].env.PI_VSCODE_TERMINAL_ID;
+	reportSwitch(root, terminalId, entered);
+
+	const items = await state.views[0].options.treeDataProvider.getChildren();
+	const leftItem = items.find((item) => item.summary.filePath === left);
+	await state.commands.get("pi.session.rename")(leftItem);
+
+	assert.equal(state.inputBoxes.length, 1, "the session the terminal left must be renameable");
+	const lines = readFileSync(left, "utf8").trim().split("\n");
+	assert.equal(JSON.parse(lines[lines.length - 1]).name, "after-switch");
+});
+
+test("switching to a session inside a terminal locks the new one", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { sessionsDir } = setup(t, { workspacePath });
+	const launched = join(sessionsDir, "s.jsonl");
+	const entered = join(sessionsDir, "other.jsonl");
+	writeFileSync(entered, '{"type":"session","version":3,"id":"other","timestamp":"2026-10-27T19:34:31.892Z","cwd":"/w"}\n');
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+		inputBox: "should-not-apply",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	const root = mkdtempSync(join(tmpdir(), "pi-ext-switch-"));
+	activateFake(extension, stubUpdates(), root);
+
+	await state.commands.get("pi.session.open")({ filePath: launched, label: "launched", cwd: workspacePath });
+	reportSwitch(root, state.terminals[0].env.PI_VSCODE_TERMINAL_ID, entered);
+
+	const items = await state.views[0].options.treeDataProvider.getChildren();
+	const enteredItem = items.find((item) => item.summary.filePath === entered);
+	await state.commands.get("pi.session.rename")(enteredItem);
+
+	assert.equal(state.inputBoxes.length, 0, "the session switched to must be guarded");
+	assert.match(state.messages[0], /\/name/);
+});
+
+test("closing a terminal forgets its session report", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { sessionsDir } = setup(t, { workspacePath });
+	const sessionFile = join(sessionsDir, "s.jsonl");
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	const root = mkdtempSync(join(tmpdir(), "pi-ext-close-"));
+	activateFake(extension, stubUpdates(), root);
+
+	await state.commands.get("pi.session.open")({ filePath: sessionFile, label: "s", cwd: workspacePath });
+	const terminalId = state.terminals[0].env.PI_VSCODE_TERMINAL_ID;
+	reportSwitch(root, terminalId, `${sessionFile}.moved`);
+
+	const dir = identityDirFor(root);
+	assert.equal(existsSync(join(dir, `${terminalId}.json`)), true);
+
+	for (const handler of state.closeListeners) handler(state.terminalObjects[0]);
+	assert.equal(existsSync(join(dir, `${terminalId}.json`)), false, "closing the tab removes the report");
 });
