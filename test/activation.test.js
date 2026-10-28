@@ -1,9 +1,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const Module = require("node:module");
-const { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } = require("node:fs");
+const { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
+
+const { readSessionSummary } = require("../dist/pi/sessions.js");
 
 /**
  * Minimal stand-in for the VS Code API. It covers exactly what activate() and
@@ -106,9 +108,13 @@ function createFakeVscode(state) {
 		},
 		window: {
 			createTreeView: (id, options) => {
-				state.views.push({ id, options });
+				const view = { id, options, visibility: [] };
+				state.views.push(view);
 				return {
-					onDidChangeVisibility: () => ({ dispose: () => {} }),
+					onDidChangeVisibility: (handler) => {
+						view.visibility.push(handler);
+						return { dispose: () => {} };
+					},
 					dispose: () => {},
 				};
 			},
@@ -167,17 +173,43 @@ function loadExtensionWith(fake) {
 	}
 }
 
+/** Loads one compiled module against a fake vscode API, bypassing a stale cache. */
+function requireWithFake(request, fake) {
+	const originalLoad = Module._load;
+	Module._load = function (moduleRequest, parent, isMain) {
+		if (moduleRequest === "vscode") return fake;
+		return originalLoad.call(this, moduleRequest, parent, isMain);
+	};
+	try {
+		delete require.cache[require.resolve(request)];
+		return require(request);
+	} finally {
+		Module._load = originalLoad;
+	}
+}
+
+async function waitFor(predicate, timeoutMs = 2000) {
+	const started = Date.now();
+	while (!predicate()) {
+		if (Date.now() - started > timeoutMs) throw new Error("timed out waiting for condition");
+		await new Promise((resolve) => setTimeout(resolve, 1));
+	}
+}
+
 function stubUpdates(pi, packageLookup = () => undefined) {
 	const stub = {
 		listeners: [],
 		invalidated: 0,
+		checked: 0,
 		onDidChange: (listener) => {
 			stub.listeners.push(listener);
 			return { dispose: () => {} };
 		},
 		pi,
 		package: packageLookup,
-		ensureChecked: () => {},
+		ensureChecked: () => {
+			stub.checked += 1;
+		},
 		invalidate: () => {
 			stub.invalidated += 1;
 		},
@@ -782,3 +814,124 @@ test("the config view lists the agent folder and expands subfolders", async (t) 
 	assert.deepEqual(children.map((child) => child.label), ["token"]);
 	assert.equal(children[0].command.command, "vscode.open");
 });
+
+test("the sessions view reuses summaries for unchanged session files", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = { workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }] };
+	const fake = createFakeVscode(state);
+	const { SessionsTreeProvider } = requireWithFake("../dist/sessions-view.js", fake);
+
+	let reads = 0;
+	const provider = new SessionsTreeProvider({
+		readSummary: async (filePath, lastActivity) => {
+			reads += 1;
+			return readSessionSummary(filePath, lastActivity);
+		},
+	});
+
+	const first = await provider.getChildren();
+	assert.equal(reads, 1);
+	const second = await provider.getChildren();
+	assert.equal(reads, 1, "the second refresh must not read the session again");
+	assert.deepEqual(
+		second.map((item) => item.label),
+		first.map((item) => item.label),
+	);
+});
+
+test("overlapping session refreshes never list at the same time", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { sessionsDir } = setup(t, { workspacePath });
+	const sessionFile = join(sessionsDir, "s.jsonl");
+
+	const state = { workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }] };
+	const fake = createFakeVscode(state);
+	const { SessionsTreeProvider } = requireWithFake("../dist/sessions-view.js", fake);
+
+	const gates = [];
+	let inFlight = 0;
+	let peak = 0;
+	const provider = new SessionsTreeProvider({
+		readSummary: async (filePath, lastActivity) => {
+			inFlight += 1;
+			peak = Math.max(peak, inFlight);
+			await new Promise((resolve) => gates.push(resolve));
+			inFlight -= 1;
+			return readSessionSummary(filePath, lastActivity);
+		},
+	});
+
+	const first = provider.getChildren();
+	await waitFor(() => gates.length === 1);
+
+	const second = provider.getChildren();
+	gates[0]();
+	appendFileSync(sessionFile, `${JSON.stringify({ type: "session_info", name: "renamed-later" })}\n`);
+
+	await first;
+	await waitFor(() => gates.length === 2);
+	gates[1]();
+
+	const rows = await second;
+	assert.equal(peak, 1, "two listings must never run at once");
+	assert.equal(rows[0].label, "renamed-later", "the queued listing must see the write");
+});
+
+test("activation waits for a Pi view before checking for updates", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	const updates = activateFake(extension);
+
+	assert.equal(updates.checked, 0, "activation must not reach the registry");
+
+	const show = (id) => {
+		const view = state.views.find((candidate) => candidate.id === id);
+		for (const handler of view.visibility) handler({ visible: true });
+	};
+
+	show("pi.configView");
+	assert.equal(updates.checked, 0, "the config view shows no update state");
+
+	show("pi.sessionsView");
+	assert.equal(updates.checked, 1);
+	show("pi.sessionsView");
+	show("pi.extensionsView");
+	assert.equal(updates.checked, 1, "the check must start only once");
+});
+
+test("the extensions view reads the inventory once per refresh", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = { workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }] };
+	const fake = createFakeVscode(state);
+	const { ExtensionsTreeProvider } = requireWithFake("../dist/extensions-view.js", fake);
+
+	let loads = 0;
+	const provider = new ExtensionsTreeProvider(stubUpdates(), async () => {
+		loads += 1;
+		return [{ source: "npm:shared", scope: "global", kind: "package" }];
+	});
+
+	const groups = await provider.getChildren();
+	await provider.getChildren(groups[0]);
+	await provider.getChildren(groups[1]);
+	assert.equal(loads, 1, "both scope groups must share one read");
+
+	await provider.getChildren(groups[1]);
+	assert.equal(loads, 1, "an expand without a refresh must reuse the read");
+
+	provider.refresh();
+	await provider.getChildren(groups[0]);
+	assert.equal(loads, 2, "a refresh must read the inventory again");
+});
+

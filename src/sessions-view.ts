@@ -2,7 +2,14 @@ import * as vscode from "vscode";
 import { existsSync } from "node:fs";
 import { messageOf } from "./errors";
 import { getAgentDir, getGlobalSettingsPath, getWorkspaceSessionDir } from "./pi/paths";
-import { appendSessionName, listSessions, sessionLabel, type SessionSummary } from "./pi/sessions";
+import {
+	appendSessionName,
+	listSessions,
+	sessionLabel,
+	type SessionSummary,
+	type SessionSummaryCache,
+	type SessionSummaryReader,
+} from "./pi/sessions";
 import { readSettingsFile } from "./pi/settings";
 import type { SessionTerminalManager } from "./terminal-manager";
 
@@ -55,6 +62,13 @@ interface SessionRow {
 	folderName: string;
 }
 
+export interface SessionsProviderOptions {
+	/** Reused across refreshes so unchanged session files are never read again. */
+	cache?: SessionSummaryCache;
+	/** Injected in tests so reads can be counted or delayed. */
+	readSummary?: SessionSummaryReader;
+}
+
 /**
  * The Sessions view: every pi session belonging to the open folder, newest
  * first. It watches the session folders so a name changed from inside pi shows
@@ -64,9 +78,18 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.Tree
 	private readonly emitter = new vscode.EventEmitter<void>();
 	readonly onDidChangeTreeData = this.emitter.event;
 
+	private readonly cache: SessionSummaryCache;
+	private readonly readSummary: SessionSummaryReader | undefined;
 	private watchers: vscode.FileSystemWatcher[] = [];
 	private watchedKey = "";
 	private timer: NodeJS.Timeout | undefined;
+	private listing: Promise<vscode.TreeItem[]> | undefined;
+	private followUp: Promise<vscode.TreeItem[]> | undefined;
+
+	constructor(options: SessionsProviderOptions = {}) {
+		this.cache = options.cache ?? new Map();
+		this.readSummary = options.readSummary;
+	}
 
 	refresh(): void {
 		this.emitter.fire();
@@ -76,7 +99,33 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.Tree
 		return element;
 	}
 
-	async getChildren(): Promise<vscode.TreeItem[]> {
+	/**
+	 * Never runs two listings at once. A request that arrives mid-listing gets
+	 * one further listing after it, so writes made before the request are
+	 * reflected instead of dropped.
+	 */
+	getChildren(): Promise<vscode.TreeItem[]> {
+		if (!this.listing) return this.startListing();
+		if (!this.followUp) {
+			this.followUp = this.listing
+				.catch(() => [])
+				.then(() => {
+					this.followUp = undefined;
+					return this.startListing();
+				});
+		}
+		return this.followUp;
+	}
+
+	private startListing(): Promise<vscode.TreeItem[]> {
+		const listing = this.buildRows().finally(() => {
+			if (this.listing === listing) this.listing = undefined;
+		});
+		this.listing = listing;
+		return listing;
+	}
+
+	private async buildRows(): Promise<vscode.TreeItem[]> {
 		const folders = vscode.workspace.workspaceFolders ?? [];
 		if (folders.length === 0) {
 			this.ensureWatchers([]);
@@ -91,7 +140,10 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.Tree
 			const cwd = folder.uri.fsPath;
 			const sessionDir = getWorkspaceSessionDir({ cwd, settingsSessionDir: settings?.sessionDir });
 			sessionDirs.push(sessionDir);
-			for (const summary of await listSessions(sessionDir)) {
+			for (const summary of await listSessions(sessionDir, {
+				cache: this.cache,
+				readSummary: this.readSummary,
+			})) {
 				rows.push({ summary, cwd, folderName: folder.name });
 			}
 		}
@@ -105,6 +157,9 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.Tree
 	dispose(): void {
 		this.clearTimer();
 		this.disposeWatchers();
+		this.cache.clear();
+		this.listing = undefined;
+		this.followUp = undefined;
 		this.emitter.dispose();
 	}
 

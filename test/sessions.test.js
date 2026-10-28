@@ -318,3 +318,117 @@ test("lists sessions from two workspace folders independently", async () => {
 		cleanup();
 	}
 });
+
+test("lists unchanged sessions without reading them again", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		writeFileSync(join(dir, "one.jsonl"), HEADER + message("first prompt"));
+		writeFileSync(join(dir, "two.jsonl"), HEADER.replace("01a17edb", "02b17edb") + message("second prompt"));
+
+		const cache = new Map();
+		let reads = 0;
+		const readSummary = async (filePath, lastActivity) => {
+			reads += 1;
+			return readSessionSummary(filePath, lastActivity);
+		};
+
+		const first = await listSessions(dir, { cache, readSummary });
+		assert.equal(reads, 2);
+		const second = await listSessions(dir, { cache, readSummary });
+		assert.equal(reads, 2, "unchanged files must not be read again");
+		assert.deepEqual(
+			second.map((summary) => summary.id),
+			first.map((summary) => summary.id),
+		);
+	} finally {
+		cleanup();
+	}
+});
+
+test("re-reads a file whose modification time changed without a size change", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = join(dir, "rewritten.jsonl");
+		writeFileSync(file, HEADER + sessionInfo("alpha"));
+
+		const cache = new Map();
+		let reads = 0;
+		const readSummary = async (filePath, lastActivity) => {
+			reads += 1;
+			return readSessionSummary(filePath, lastActivity);
+		};
+
+		assert.equal((await listSessions(dir, { cache, readSummary }))[0].name, "alpha");
+		assert.equal(reads, 1);
+
+		writeFileSync(file, HEADER + sessionInfo("bravo"));
+		const later = new Date(Date.now() + 5000);
+		require("node:fs").utimesSync(file, later, later);
+
+		const refreshed = await listSessions(dir, { cache, readSummary });
+		assert.equal(refreshed[0].name, "bravo");
+		assert.equal(reads, 2, "a changed modification time must force a new read");
+	} finally {
+		cleanup();
+	}
+});
+
+test("an appended name and a newer time move the session to the top", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const older = join(dir, "older.jsonl");
+		const newer = join(dir, "newer.jsonl");
+		writeFileSync(older, HEADER + message("older prompt"));
+		writeFileSync(newer, HEADER.replace("01a17edb", "02b17edb") + message("newer prompt"));
+		const oldTime = new Date("2026-01-01T00:00:00Z");
+		const newTime = new Date("2026-02-01T00:00:00Z");
+		require("node:fs").utimesSync(older, oldTime, oldTime);
+		require("node:fs").utimesSync(newer, newTime, newTime);
+
+		const cache = new Map();
+		let reads = 0;
+		const readSummary = async (filePath, lastActivity) => {
+			reads += 1;
+			return readSessionSummary(filePath, lastActivity);
+		};
+
+		assert.deepEqual(
+			(await listSessions(dir, { cache, readSummary })).map((summary) => summary.filePath),
+			[newer, older],
+		);
+		assert.equal(reads, 2);
+
+		writeFileSync(older, HEADER + message("older prompt") + sessionInfo("renamed"));
+		const newest = new Date("2026-03-01T00:00:00Z");
+		require("node:fs").utimesSync(older, newest, newest);
+
+		const refreshed = await listSessions(dir, { cache, readSummary });
+		assert.deepEqual(
+			refreshed.map((summary) => summary.filePath),
+			[older, newer],
+		);
+		assert.equal(refreshed[0].name, "renamed");
+		assert.equal(reads, 3, "only the changed file is read again");
+	} finally {
+		cleanup();
+	}
+});
+
+test("a removed session is dropped from the listing and the cache", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		writeFileSync(join(dir, "one.jsonl"), HEADER);
+		writeFileSync(join(dir, "two.jsonl"), HEADER.replace("01a17edb", "02b17edb"));
+
+		const cache = new Map();
+		assert.equal((await listSessions(dir, { cache })).length, 2);
+		assert.equal(cache.size, 2);
+
+		rmSync(join(dir, "one.jsonl"));
+		assert.equal((await listSessions(dir, { cache })).length, 1);
+		assert.equal(cache.size, 1);
+	} finally {
+		cleanup();
+	}
+});
+

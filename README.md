@@ -53,12 +53,16 @@ again — when the workspace is reopened. After a plain window reload the
 processes usually survive and reconnect, and the extension re-adopts them.
 
 The extension itself never leaves a process behind: the only children it spawns
-are `pi install`, `pi update` and `pi remove`, which run to completion.
+are short-lived pi commands (`--version`, `install`, `update`, `remove`), which
+run to completion.
 
 Updating pi is refused while a session tab started here is still running, since
 replacing an installed binary under a live process can break it. Close those
-tabs (or quit pi inside them) and try again. The refresh button in either view
-header re-checks for updates immediately.
+tabs (or quit pi inside them) and try again. Version checking starts the first
+time the Sessions or Pi Extensions view is shown, so a window that never opens
+them makes no registry request. The refresh button in either view header
+re-checks for updates immediately; a press made while a check is running
+re-checks once more as soon as that check finishes.
 
 ## Tab titles
 

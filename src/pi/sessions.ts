@@ -1,7 +1,7 @@
 import { open, readdir, stat } from "node:fs/promises";
 import { appendFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 /**
  * Reads pi session files without loading them. A transcript can be tens of
@@ -26,6 +26,22 @@ export interface SessionSummary {
 }
 
 type JsonRecord = Record<string, unknown>;
+
+/** One cached summary, valid while the file keeps this size and modification time. */
+export interface CachedSessionSummary {
+	size: number;
+	mtimeMs: number;
+	summary: SessionSummary;
+}
+
+export type SessionSummaryCache = Map<string, CachedSessionSummary>;
+export type SessionSummaryReader = (filePath: string, lastActivity: number) => Promise<SessionSummary | null>;
+
+export interface ListSessionsOptions {
+	cache?: SessionSummaryCache;
+	/** Injected in tests so reads can be counted. */
+	readSummary?: SessionSummaryReader;
+}
 
 function asRecord(value: unknown): JsonRecord | undefined {
 	return typeof value === "object" && value !== null ? (value as JsonRecord) : undefined;
@@ -214,17 +230,30 @@ export async function appendSessionName(filePath: string, name: string): Promise
 	await appendFile(filePath, `${separator}${JSON.stringify(entry)}\n`, "utf8");
 }
 
-async function readOne(filePath: string): Promise<SessionSummary | null> {
+async function readOne(filePath: string, options: ListSessionsOptions): Promise<SessionSummary | null> {
+	const readSummary = options.readSummary ?? readSessionSummary;
 	try {
 		const stats = await stat(filePath);
-		return await readSessionSummary(filePath, stats.mtimeMs);
+		const cached = options.cache?.get(filePath);
+		if (cached && cached.size === stats.size && cached.mtimeMs === stats.mtimeMs) return cached.summary;
+
+		const summary = await readSummary(filePath, stats.mtimeMs);
+		if (summary && options.cache) {
+			options.cache.set(filePath, { size: stats.size, mtimeMs: stats.mtimeMs, summary });
+		}
+		return summary;
 	} catch {
 		return null;
 	}
 }
 
-/** Lists a session directory newest first, skipping anything unreadable. */
-export async function listSessions(sessionDir: string): Promise<SessionSummary[]> {
+/**
+ * Lists a session directory newest first, skipping anything unreadable. A cache
+ * lets a caller pay only for files whose identity changed: pi appends on every
+ * write, so a grown file always has a new size, and the modification time
+ * catches an in-place rewrite by another tool.
+ */
+export async function listSessions(sessionDir: string, options: ListSessionsOptions = {}): Promise<SessionSummary[]> {
 	let names: string[];
 	try {
 		const entries = await readdir(sessionDir, { withFileTypes: true });
@@ -235,10 +264,17 @@ export async function listSessions(sessionDir: string): Promise<SessionSummary[]
 		return [];
 	}
 
+	if (options.cache) {
+		const present = new Set(names);
+		for (const key of options.cache.keys()) {
+			if (dirname(key) === sessionDir && !present.has(key)) options.cache.delete(key);
+		}
+	}
+
 	const summaries: SessionSummary[] = [];
 	for (let index = 0; index < names.length; index += READ_CONCURRENCY) {
 		const chunk = names.slice(index, index + READ_CONCURRENCY);
-		const results = await Promise.all(chunk.map((filePath) => readOne(filePath)));
+		const results = await Promise.all(chunk.map((filePath) => readOne(filePath, options)));
 		for (const result of results) {
 			if (result) summaries.push(result);
 		}

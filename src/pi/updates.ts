@@ -112,6 +112,21 @@ export function parseVersionOutput(output: string): string | undefined {
 	return match?.[0];
 }
 
+const REGISTRY_CONCURRENCY = 6;
+
+/** Runs `task` over `items` with at most `limit` tasks in flight. */
+async function forEachLimited<T>(items: readonly T[], limit: number, task: (item: T) => Promise<void>): Promise<void> {
+	let next = 0;
+	const worker = async (): Promise<void> => {
+		while (next < items.length) {
+			const item = items[next];
+			next += 1;
+			await task(item);
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
 /** Only packages with a newer version in the registry are reported. */
 export async function findUpdates(
 	entries: readonly PiPackageEntry[],
@@ -126,22 +141,20 @@ export async function findUpdates(
 	const updates = new Map<string, UpdateInfo>();
 	const candidates = entries.filter((entry) => entry.kind === "package" && npmNameOf(entry.source) !== undefined);
 
-	await Promise.all(
-		candidates.map(async (entry) => {
-			const name = npmNameOf(entry.source);
-			const manifest = installedManifestPath(entry, { agentDir: options.agentDir, cwd: options.cwd });
-			if (!name || !manifest) return;
+	await forEachLimited(candidates, REGISTRY_CONCURRENCY, async (entry) => {
+		const name = npmNameOf(entry.source);
+		const manifest = installedManifestPath(entry, { agentDir: options.agentDir, cwd: options.cwd });
+		if (!name || !manifest) return;
 
-			const installed = await readVersion(manifest);
-			if (!installed) return;
+		const installed = await readVersion(manifest);
+		if (!installed) return;
 
-			const latest = await options.fetchLatest(name);
-			if (!latest) return;
-			if (compareVersions(installed, latest) >= 0) return;
+		const latest = await options.fetchLatest(name);
+		if (!latest) return;
+		if (compareVersions(installed, latest) >= 0) return;
 
-			updates.set(`${entry.scope}:${entry.source}`, { installed, latest });
-		}),
-	);
+		updates.set(`${entry.scope}:${entry.source}`, { installed, latest });
+	});
 
 	return updates;
 }

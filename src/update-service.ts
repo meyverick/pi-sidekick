@@ -48,6 +48,8 @@ export class UpdateService implements UpdateStatus, vscode.Disposable {
 	private piInfo: UpdateInfo | undefined;
 	private readonly packageUpdates = new Map<string, UpdateInfo>();
 	private running: Promise<void> | undefined;
+	private rerun = false;
+	private disposed = false;
 
 	private readonly fetchLatest: FetchLatest;
 	private readonly readPiVersion: (executable: string) => Promise<string | undefined>;
@@ -67,20 +69,37 @@ export class UpdateService implements UpdateStatus, vscode.Disposable {
 	}
 
 	ensureChecked(): void {
-		if (this.running) return;
-		this.running = this.check().finally(() => {
-			this.running = undefined;
-		});
+		if (this.running || this.disposed) return;
+		this.start();
 	}
 
+	/** Starts a fresh check now, or one more once the running check finishes. */
 	invalidate(): void {
-		this.running = undefined;
-		this.ensureChecked();
+		if (this.disposed) return;
+		if (this.running) {
+			this.rerun = true;
+			return;
+		}
+		this.start();
 	}
 
 	dispose(): void {
+		this.disposed = true;
+		this.rerun = false;
 		this.emitter.dispose();
 		this.packageUpdates.clear();
+	}
+
+	private start(): void {
+		this.running = this.check()
+			.catch(() => undefined)
+			.finally(() => {
+				this.running = undefined;
+				if (this.rerun) {
+					this.rerun = false;
+					this.start();
+				}
+			});
 	}
 
 	private async checkPi(executable: string): Promise<UpdateInfo | undefined> {
@@ -110,6 +129,8 @@ export class UpdateService implements UpdateStatus, vscode.Disposable {
 			this.checkPi(executable),
 			findUpdates(entries, { agentDir, cwd, fetchLatest: this.fetchLatest }),
 		]);
+
+		if (this.disposed) return;
 
 		this.piInfo = piInfo;
 		this.packageUpdates.clear();

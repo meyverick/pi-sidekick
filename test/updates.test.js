@@ -1,5 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const Module = require("node:module");
 const { mkdtempSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
@@ -16,6 +17,47 @@ const {
 	registryPackageUrl,
 	updateKey,
 } = require("../dist/pi/updates.js");
+
+/** Loads the update service against a minimal vscode stand-in. */
+function loadUpdateService() {
+	const fake = {
+		EventEmitter: class {
+			constructor() {
+				this.listeners = [];
+				this.event = (listener) => {
+					this.listeners.push(listener);
+					return { dispose: () => {} };
+				};
+			}
+			fire() {
+				for (const listener of this.listeners) listener();
+			}
+			dispose() {
+				this.listeners = [];
+			}
+		},
+	};
+
+	const originalLoad = Module._load;
+	Module._load = function (request, parent, isMain) {
+		if (request === "vscode") return fake;
+		return originalLoad.call(this, request, parent, isMain);
+	};
+	try {
+		delete require.cache[require.resolve("../dist/update-service.js")];
+		return require("../dist/update-service.js").UpdateService;
+	} finally {
+		Module._load = originalLoad;
+	}
+}
+
+async function waitFor(predicate, timeoutMs = 2000) {
+	const started = Date.now();
+	while (!predicate()) {
+		if (Date.now() - started > timeoutMs) throw new Error("timed out waiting for condition");
+		await new Promise((resolve) => setTimeout(resolve, 1));
+	}
+}
 
 test("compares versions by number, not by string", () => {
 	assert.ok(compareVersions("1.9.0", "1.10.0") < 0);
@@ -135,3 +177,115 @@ test("update keys distinguish scope", () => {
 	assert.equal(updateKey("global", "npm:tool"), "global:npm:tool");
 	assert.equal(updateKey("workspace", "npm:tool"), "workspace:npm:tool");
 });
+
+test("caps registry requests while still reporting every update", async () => {
+	const entries = Array.from({ length: 12 }, (_, index) => ({
+		source: `npm:pkg-${index}`,
+		scope: "global",
+		kind: "package",
+	}));
+
+	let inFlight = 0;
+	let peak = 0;
+	const updates = await findUpdates(entries, {
+		agentDir: "/agent",
+		readVersion: async () => "1.0.0",
+		fetchLatest: async () => {
+			inFlight += 1;
+			peak = Math.max(peak, inFlight);
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			inFlight -= 1;
+			return "2.0.0";
+		},
+	});
+
+	assert.ok(peak <= 6, `expected at most 6 registry reads in flight, saw ${peak}`);
+	assert.equal(updates.size, 12);
+});
+
+test("a refresh during a check queues exactly one more check", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-agent-"));
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = root;
+	t.after(() => {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	const UpdateService = loadUpdateService();
+	const gates = [];
+	let checks = 0;
+	let inFlight = 0;
+	let peak = 0;
+	let fired = 0;
+	const service = new UpdateService({
+		resolver: { resolve: async () => "/fake/pi", invalidate: () => {} },
+		configuredPath: () => "",
+		readPiVersion: async () => {
+			checks += 1;
+			inFlight += 1;
+			peak = Math.max(peak, inFlight);
+			await new Promise((resolve) => gates.push(resolve));
+			inFlight -= 1;
+			return "1.0.0";
+		},
+		fetchLatest: async () => "1.0.0",
+	});
+	service.onDidChange(() => {
+		fired += 1;
+	});
+
+	service.ensureChecked();
+	await waitFor(() => gates.length === 1);
+	service.invalidate();
+	service.invalidate();
+	service.ensureChecked();
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	assert.equal(gates.length, 1, "no second check may start while one runs");
+
+	gates[0]();
+	await waitFor(() => gates.length === 2);
+	gates[1]();
+	await waitFor(() => fired === 2);
+
+	assert.equal(checks, 2, "repeated refreshes collapse into one rerun");
+	assert.equal(peak, 1, "checks must never overlap");
+	service.dispose();
+});
+
+test("a check that finishes after dispose does not fire", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-agent-"));
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = root;
+	t.after(() => {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	const UpdateService = loadUpdateService();
+	const gates = [];
+	let fired = 0;
+	const service = new UpdateService({
+		resolver: { resolve: async () => "/fake/pi", invalidate: () => {} },
+		configuredPath: () => "",
+		readPiVersion: async () => {
+			await new Promise((resolve) => gates.push(resolve));
+			return "1.0.0";
+		},
+		fetchLatest: async () => "1.0.0",
+	});
+	service.onDidChange(() => {
+		fired += 1;
+	});
+
+	service.ensureChecked();
+	await waitFor(() => gates.length === 1);
+	service.dispose();
+	gates[0]();
+	await new Promise((resolve) => setTimeout(resolve, 20));
+
+	assert.equal(fired, 0, "a disposed service must not publish a late result");
+});
+

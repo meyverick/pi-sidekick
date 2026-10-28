@@ -62,6 +62,13 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 	};
 	const renameDeps = { terminals, provider: sessions };
 
+	let updatesStarted = false;
+	const startUpdates = (): void => {
+		if (updatesStarted) return;
+		updatesStarted = true;
+		updates.ensureChecked();
+	};
+
 	void vscode.commands.executeCommand("setContext", "pi.piUpdateAvailable", updates.pi !== undefined);
 
 	context.subscriptions.push(
@@ -85,10 +92,14 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			if (event.affectsConfiguration("pi.executablePath")) resolver.invalidate();
 		}),
 		sessionsView.onDidChangeVisibility((event) => {
-			if (event.visible) sessions.refresh();
+			if (!event.visible) return;
+			sessions.refresh();
+			startUpdates();
 		}),
 		extensionsView.onDidChangeVisibility((event) => {
-			if (event.visible) extensions.refresh();
+			if (!event.visible) return;
+			extensions.refresh();
+			startUpdates();
 		}),
 		configView.onDidChangeVisibility((event) => {
 			if (event.visible) config.refresh();
@@ -132,8 +143,6 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 		vscode.commands.registerCommand("pi.updates.refresh", () => updates.invalidate()),
 		vscode.commands.registerCommand("pi.config.refresh", () => config.refresh()),
 	);
-
-	updates.ensureChecked();
 }
 
 export function deactivate(): void {}

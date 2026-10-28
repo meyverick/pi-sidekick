@@ -35,14 +35,30 @@ export class ScopeGroupItem extends vscode.TreeItem {
 	}
 }
 
+type PackageLoader = () => Promise<PiPackageEntry[]>;
+
+function loadInstalledPackages(): Promise<PiPackageEntry[]> {
+	const folder = vscode.workspace.workspaceFolders?.[0];
+	return listPackages({
+		globalSettings: getGlobalSettingsPath(getAgentDir()),
+		workspaceSettings: folder ? getWorkspaceSettingsPath(folder.uri.fsPath) : undefined,
+	});
+}
+
 /** Installed pi packages, grouped by the scope they were installed in. */
 export class ExtensionsTreeProvider implements vscode.TreeDataProvider<vscode.TreeItem> {
 	private readonly emitter = new vscode.EventEmitter<void>();
 	readonly onDidChangeTreeData = this.emitter.event;
 
-	constructor(private readonly updates: UpdateStatus) {}
+	private loaded: Promise<PiPackageEntry[]> | undefined;
+
+	constructor(
+		private readonly updates: UpdateStatus,
+		private readonly loadPackages: PackageLoader = loadInstalledPackages,
+	) {}
 
 	refresh(): void {
+		this.loaded = undefined;
 		this.emitter.fire();
 	}
 
@@ -60,12 +76,10 @@ export class ExtensionsTreeProvider implements vscode.TreeDataProvider<vscode.Tr
 			.map((entry) => new PiPackageItem(entry, this.updates.package(entry)));
 	}
 
-	private async load(): Promise<PiPackageEntry[]> {
-		const folder = vscode.workspace.workspaceFolders?.[0];
-		return listPackages({
-			globalSettings: getGlobalSettingsPath(getAgentDir()),
-			workspaceSettings: folder ? getWorkspaceSettingsPath(folder.uri.fsPath) : undefined,
-		});
+	/** Both scope groups share one read; a refresh drops it. */
+	private load(): Promise<PiPackageEntry[]> {
+		this.loaded ??= this.loadPackages();
+		return this.loaded;
 	}
 }
 
