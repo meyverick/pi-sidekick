@@ -81,6 +81,13 @@ function createFakeVscode(state) {
 		ProgressLocation: { Notification: 15 },
 		workspace: {
 			workspaceFolders: state.workspaceFolders,
+			fs: {
+				delete: async (uri, options) => {
+					state.deletions ??= [];
+					state.deletions.push({ path: uri.fsPath, options });
+					rmSync(uri.fsPath, { force: true });
+				},
+			},
 			getConfiguration: (section) => ({
 				get: (key, fallback) => (section === "pi" && key === "executablePath" ? state.executablePath ?? fallback : fallback),
 			}),
@@ -146,7 +153,7 @@ function createFakeVscode(state) {
 			},
 			showWarningMessage: async (message) => {
 				state.warnings.push(message);
-				return undefined;
+				return state.warningAnswer;
 			},
 			showQuickPick: async (items) => items[0],
 			showInputBox: async (options) => {
@@ -313,6 +320,7 @@ test("activate registers the views and commands from the manifest", async (t) =>
 			"pi.extension.uninstall",
 			"pi.extension.update",
 			"pi.self.update",
+			"pi.session.delete",
 			"pi.session.new",
 			"pi.session.open",
 			"pi.session.rename",
@@ -1168,4 +1176,100 @@ test("closing a terminal forgets its session report", async (t) => {
 
 	for (const handler of state.closeListeners) handler(state.terminalObjects[0]);
 	assert.equal(existsSync(join(dir, `${terminalId}.json`)), false, "closing the tab removes the report");
+});
+
+test("deleting a session confirms, uses the trash, and removes the row", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { sessionsDir } = setup(t, { workspacePath });
+	const sessionFile = join(sessionsDir, "s.jsonl");
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+		warningAnswer: "Delete",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	activateFake(extension);
+
+	const provider = state.views[0].options.treeDataProvider;
+	const [item] = await provider.getChildren();
+	await state.commands.get("pi.session.delete")(item);
+
+	assert.equal(state.warnings.length, 1);
+	assert.match(state.warnings[0], /Delete session "test-session"\?/);
+	assert.equal(state.deletions.length, 1);
+	assert.equal(state.deletions[0].path, sessionFile);
+	assert.equal(state.deletions[0].options.useTrash, true, "the platform trash must be used");
+	assert.deepEqual(await provider.getChildren(), []);
+	assert.match(state.messages.at(-1), /Deleted "test-session"/);
+});
+
+test("dismissing the delete confirmation removes nothing", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	activateFake(extension);
+
+	const provider = state.views[0].options.treeDataProvider;
+	const [item] = await provider.getChildren();
+	await state.commands.get("pi.session.delete")(item);
+
+	assert.equal(state.warnings.length, 1);
+	assert.equal(state.deletions, undefined, "no delete call may be made");
+	assert.equal((await provider.getChildren()).length, 1);
+});
+
+test("deleting a running session is refused before any dialog", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { sessionsDir } = setup(t, { workspacePath });
+	const sessionFile = join(sessionsDir, "s.jsonl");
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+		warningAnswer: "Delete",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	activateFake(extension);
+
+	const provider = state.views[0].options.treeDataProvider;
+	const [item] = await provider.getChildren();
+	await state.commands.get("pi.session.open")({ filePath: sessionFile, label: "s", cwd: workspacePath });
+	await state.commands.get("pi.session.delete")(item);
+
+	assert.equal(state.warnings.length, 0, "a refusal must not ask for confirmation");
+	assert.equal(state.deletions, undefined);
+	assert.match(state.messages.at(-1), /Close the terminal tab running "test-session"/);
+});
+
+test("a session whose terminal exited can be deleted", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { sessionsDir } = setup(t, { workspacePath });
+	const sessionFile = join(sessionsDir, "s.jsonl");
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+		warningAnswer: "Delete",
+		windowTerminals: [
+			{ creationOptions: { shellPath: "/usr/local/bin/pi", shellArgs: ["--session", sessionFile] }, exitStatus: { code: 0 } },
+		],
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	activateFake(extension);
+
+	const [item] = await state.views[0].options.treeDataProvider.getChildren();
+	await state.commands.get("pi.session.delete")(item);
+
+	assert.equal(state.deletions.length, 1);
+	assert.equal(state.deletions[0].path, sessionFile);
 });

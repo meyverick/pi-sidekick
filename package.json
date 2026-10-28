@@ -55,6 +55,11 @@
         "icon": "$(edit)"
       },
       {
+        "command": "pi.session.delete",
+        "title": "Delete Session",
+        "icon": "$(trash)"
+      },
+      {
         "command": "pi.extension.install",
         "title": "Install Pi Package...",
         "icon": "$(plus)"
@@ -128,6 +133,11 @@
           "command": "pi.session.rename",
           "when": "view == pi.sessionsView && viewItem == piSessionItem",
           "group": "1_modification"
+        },
+        {
+          "command": "pi.session.delete",
+          "when": "view == pi.sessionsView && viewItem == piSessionItem",
+          "group": "2_destructive"
         },
         {
           "command": "pi.extension.update",

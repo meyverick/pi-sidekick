@@ -228,6 +228,37 @@ export interface RenameDeps {
 	provider: SessionsTreeProvider;
 }
 
+export async function deleteSession(item: SessionItem, deps: RenameDeps): Promise<void> {
+	const filePath = item.summary.filePath;
+	const label = sessionLabel(item.summary);
+
+	// Checked before the dialog: a refused delete should not ask for permission.
+	if (deps.terminals.isSessionOpen(filePath)) {
+		void vscode.window.showInformationMessage(
+			`Close the terminal tab running "${label}" before deleting it.`,
+		);
+		return;
+	}
+
+	const confirmation = await vscode.window.showWarningMessage(
+		`Delete session "${label}"?`,
+		{
+			modal: true,
+			detail: `${filePath}\n\nThe file is moved to the system trash where the platform provides one.`,
+		},
+		"Delete",
+	);
+	if (confirmation !== "Delete") return;
+
+	try {
+		await vscode.workspace.fs.delete(vscode.Uri.file(filePath), { useTrash: true });
+		deps.provider.refresh();
+		void vscode.window.showInformationMessage(`Deleted "${label}".`);
+	} catch (error) {
+		void vscode.window.showErrorMessage(`Delete failed: ${messageOf(error)}`);
+	}
+}
+
 export async function renameSession(item: SessionItem, deps: RenameDeps): Promise<void> {
 	if (deps.terminals.isSessionOpen(item.summary.filePath)) {
 		void vscode.window.showInformationMessage(

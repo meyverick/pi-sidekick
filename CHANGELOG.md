@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Delete a session from its context menu: the file moves to the platform trash,
+  and the action is refused while that session is running in a terminal.
 - Pi activity-bar container with a Sessions view and a Pi Extensions view.
 - Sessions view lists the open folder's pi sessions by name, newest first, and
   opens them as editor-area terminals; the toolbar button starts a new session.

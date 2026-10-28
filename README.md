@@ -31,6 +31,10 @@ actionable.
 editor. The view reads names only — it never decodes `auth.json` or anything
 under `secrets/`.
 
+Right-click a session to rename or delete it. Delete asks once, then moves the
+session file to the platform trash (Recycle Bin, Trash, or XDG trash), and it is
+refused while that session is running in a tab.
+
 ## Settings
 
 | Setting | Default | Meaning |

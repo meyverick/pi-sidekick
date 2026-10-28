@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { messageOf } from "./errors";
 import { PiExecutableResolver } from "./pi/executable";
 import { ConfigTreeProvider } from "./config-view";
-import { SessionsTreeProvider, SessionItem, renameSession } from "./sessions-view";
+import { SessionsTreeProvider, SessionItem, deleteSession, renameSession } from "./sessions-view";
 import {
 	ExtensionsTreeProvider,
 	PiPackageItem,
@@ -134,6 +134,7 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 		),
 
 		vscode.commands.registerCommand("pi.session.rename", (item: SessionItem) => renameSession(item, renameDeps)),
+		vscode.commands.registerCommand("pi.session.delete", (item: SessionItem) => deleteSession(item, renameDeps)),
 
 		vscode.commands.registerCommand("pi.extension.install", (item: ScopeGroupItem) =>
 			item instanceof ScopeGroupItem ? installPackage(item, packageDeps) : undefined,

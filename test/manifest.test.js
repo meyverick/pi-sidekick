@@ -17,6 +17,7 @@ test("every contributed command is also listed for a view", () => {
 		"pi.extension.uninstall",
 		"pi.extension.update",
 		"pi.self.update",
+		"pi.session.delete",
 		"pi.session.new",
 		"pi.session.open",
 		"pi.session.rename",
@@ -50,4 +51,11 @@ test("the session bridge ships with the extension", () => {
 		.map((line) => line.trim())
 		.some((line) => line.length > 0 && line.startsWith("bridge"));
 	assert.equal(excludesBridge, false, "packaging must not drop the bridge");
+});
+
+test("the delete action is offered on session rows", () => {
+	const entry = manifest.contributes.menus["view/item/context"].find((item) => item.command === "pi.session.delete");
+	assert.ok(entry, "the delete command needs a context-menu entry");
+	assert.equal(entry.when, "view == pi.sessionsView && viewItem == piSessionItem");
+	assert.match(entry.group, /destructive/);
 });
