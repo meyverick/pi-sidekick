@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { existsSync, mkdtempSync, rmSync } = require("node:fs");
+const { existsSync, mkdtempSync, readFileSync, rmSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 
@@ -161,7 +161,34 @@ test("reports an actionable error when nothing resolves", async () => {
 	});
 });
 
-test("a failed resolution is not cached", async () => {
+test("a failed resolution is reused for five seconds", async () => {
+	const available = new Set();
+	let probes = 0;
+	let clock = 1_000;
+	const resolver = new PiExecutableResolver({
+		env: { PATH: "/opt/bin" },
+		platform: "darwin",
+		exists: async (candidate) => {
+			probes += 1;
+			return available.has(candidate);
+		},
+		runShell: async () => "",
+		now: () => clock,
+	});
+
+	await assert.rejects(() => resolver.resolve(""));
+	const afterFirst = probes;
+	assert.ok(afterFirst > 0, "the first attempt probes");
+
+	await assert.rejects(() => resolver.resolve(""));
+	assert.equal(probes, afterFirst, "a second attempt inside the window reuses the failure");
+
+	available.add("/opt/bin/pi");
+	clock += 5_000;
+	assert.equal(await resolver.resolve(""), "/opt/bin/pi", "the window expiring finds an installed pi");
+});
+
+test("invalidating drops a remembered failure", async () => {
 	const available = new Set();
 	const resolver = new PiExecutableResolver({
 		env: { PATH: "/opt/bin" },
@@ -172,6 +199,7 @@ test("a failed resolution is not cached", async () => {
 
 	await assert.rejects(() => resolver.resolve(""));
 	available.add("/opt/bin/pi");
+	resolver.invalidate();
 	assert.equal(await resolver.resolve(""), "/opt/bin/pi");
 });
 
@@ -227,14 +255,85 @@ test("output beyond the cap is truncated, not buffered", async () => {
 	assert.equal(out.length, 1024 * 1024);
 });
 
-test("parallel PATH probing keeps PATH precedence", async () => {
+test("an already-cancelled token rejects without spawning", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-cancel-"));
+	const marker = join(dir, "spawned");
+	try {
+		const token = {
+			isCancellationRequested: true,
+			onCancellationRequested: () => ({ dispose: () => {} }),
+		};
+		await assert.rejects(
+			() => runPi("/bin/sh", ["-c", `touch '${marker}'`], undefined, 1000, token),
+			/cancelled/,
+		);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.equal(existsSync(marker), false, "no child was spawned");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a cancelled command is killed even when it ignores SIGTERM", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-cancel-"));
+	const marker = join(dir, "pid");
+	const script = `trap "" TERM; echo $$ > '${marker}'; while true; do sleep 1; done`;
+	let timer;
+	const token = {
+		isCancellationRequested: false,
+		onCancellationRequested(listener) {
+			timer = setTimeout(listener, 200);
+			return { dispose: () => clearTimeout(timer) };
+		},
+	};
+	try {
+		const started = Date.now();
+		await assert.rejects(
+			() => runPi("/bin/sh", ["-c", script], undefined, 60_000, token),
+			/cancelled/,
+		);
+		assert.ok(Date.now() - started < 5_000, "cancellation settles immediately");
+
+		const pid = Number(readFileSync(marker, "utf8").trim());
+		const deadline = Date.now() + 3_000;
+		let alive = true;
+		while (alive && Date.now() < deadline) {
+			try {
+				process.kill(pid, 0);
+			} catch {
+				alive = false;
+			}
+			if (alive) await new Promise((resolve) => setTimeout(resolve, 50));
+		}
+		assert.equal(alive, false, "the process group must not outlive the cancellation");
+	} finally {
+		try {
+			process.kill(Number(readFileSync(marker, "utf8").trim()), "SIGKILL");
+		} catch {
+			// Already gone or never recorded.
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("PATH probing stops at the first match", async () => {
 	const calls = [];
 	const found = await findOnPath("pi", "/a:/b:/c", async (candidate) => {
 		calls.push(candidate);
 		return candidate === "/a/pi" || candidate === "/b/pi";
 	});
 	assert.equal(found, "/a/pi");
-	assert.equal(calls.length, 3, "every candidate is probed in one pass");
+	assert.deepEqual(calls, ["/a/pi"], "directories after the match are not probed");
+});
+
+test("PATH precedence survives a miss before the match", async () => {
+	const calls = [];
+	const found = await findOnPath("pi", "/a:/b:/c", async (candidate) => {
+		calls.push(candidate);
+		return candidate === "/b/pi";
+	});
+	assert.equal(found, "/b/pi");
+	assert.deepEqual(calls, ["/a/pi", "/b/pi"]);
 });
 
 test("overlapping cold resolves share one probe", async () => {

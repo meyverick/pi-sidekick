@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { messageOf } from "./errors";
-import { runPi, PROBE_TIMEOUT_MS, type PiExecutableResolver } from "./pi/executable";
+import { runPi, MUTATING_TIMEOUT_MS, PROBE_TIMEOUT_MS, type PiExecutableResolver } from "./pi/executable";
 import { getAgentDir, getGlobalSettingsPath, getWorkspaceSettingsPath } from "./pi/paths";
 import { listPackages, type PiPackageEntry } from "./pi/settings";
 import type { SessionTerminalManager } from "./terminal-manager";
@@ -12,6 +12,7 @@ import {
 	updateKey,
 	type FetchLatest,
 	type UpdateInfo,
+	type ValidatorStore,
 } from "./pi/updates";
 
 const PI_PACKAGE = "@earendil-works/pi-coding-agent";
@@ -33,6 +34,8 @@ export interface UpdateServiceDeps {
 	configuredPath: () => string;
 	workspaceRoot?: () => string | undefined;
 	fetchLatest?: FetchLatest;
+	/** Kept across windows so an unchanged manifest costs a 304. */
+	validators?: ValidatorStore;
 	readPiVersion?: (executable: string) => Promise<string | undefined>;
 }
 
@@ -55,7 +58,7 @@ export class UpdateService implements UpdateStatus, vscode.Disposable {
 	private readonly readPiVersion: (executable: string) => Promise<string | undefined>;
 
 	constructor(private readonly deps: UpdateServiceDeps) {
-		this.fetchLatest = deps.fetchLatest ?? createRegistryFetcher(globalThis.fetch.bind(globalThis));
+		this.fetchLatest = deps.fetchLatest ?? createRegistryFetcher(globalThis.fetch.bind(globalThis), deps.validators);
 		this.readPiVersion =
 			deps.readPiVersion ??
 			(async (executable) => parseVersionOutput(await runPi(executable, ["--version"], undefined, PROBE_TIMEOUT_MS)));
@@ -164,13 +167,17 @@ export function updatePi(deps: {
 		}
 
 		await vscode.window.withProgress(
-			{ location: vscode.ProgressLocation.Notification, title: "Updating pi…" },
-			async () => {
+			{ location: vscode.ProgressLocation.Notification, title: "Updating pi…", cancellable: true },
+			async (_progress, token) => {
 				try {
-					await runPi(executable, ["update"]);
+					await runPi(executable, ["update"], undefined, MUTATING_TIMEOUT_MS, token);
 					deps.updates.invalidate();
 					void vscode.window.showInformationMessage("Pi updated. Restart open sessions to use the new version.");
 				} catch (error) {
+					if (token.isCancellationRequested) {
+						void vscode.window.showWarningMessage("Pi update cancelled.");
+						return;
+					}
 					void vscode.window.showErrorMessage(`Update failed: ${messageOf(error)}`);
 				}
 			},

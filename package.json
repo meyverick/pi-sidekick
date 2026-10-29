@@ -2,7 +2,7 @@
   "name": "pi-vscode",
   "displayName": "Pi",
   "description": "Session and extension sidebar for the pi coding agent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "meyverick",
   "license": "MIT",
   "categories": [
@@ -31,11 +31,13 @@
         },
         {
           "id": "pi.extensionsView",
-          "name": "Pi Extensions"
+          "name": "Pi Extensions",
+          "visibility": "collapsed"
         },
         {
           "id": "pi.configView",
-          "name": "Pi Config"
+          "name": "Pi Config",
+          "visibility": "collapsed"
         }
       ]
     },

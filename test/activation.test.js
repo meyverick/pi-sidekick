@@ -160,7 +160,25 @@ function createFakeVscode(state) {
 				state.inputBoxes.push(options ?? {});
 				return state.inputBox;
 			},
-			withProgress: async (_options, task) => task(),
+			withProgress: async (options, task) => {
+				state.progressOptions ??= [];
+				state.progressOptions.push(options);
+				const listeners = [];
+				const token = {
+					get isCancellationRequested() {
+						return state.progressCancelled === true;
+					},
+					onCancellationRequested: (listener) => {
+						listeners.push(listener);
+						return { dispose: () => {} };
+					},
+				};
+				state.cancelProgress = () => {
+					state.progressCancelled = true;
+					for (const listener of listeners) listener();
+				};
+				return task({ report: () => {} }, token);
+			},
 		},
 		commands: {
 			registerCommand: (id, handler) => {
@@ -242,6 +260,16 @@ function makeContext(root = mkdtempSync(join(tmpdir(), "pi-ext-"))) {
 		subscriptions: [],
 		globalStorageUri: { fsPath: join(root, "global") },
 		extensionUri: { fsPath: join(root, "extension") },
+		globalState: {
+			values: new Map(),
+			get(key) {
+				return this.values.get(key);
+			},
+			update(key, value) {
+				this.values.set(key, value);
+				return Promise.resolve();
+			},
+		},
 	};
 }
 
@@ -1272,4 +1300,71 @@ test("a session whose terminal exited can be deleted", async (t) => {
 
 	assert.equal(state.deletions.length, 1);
 	assert.equal(state.deletions[0].path, sessionFile);
+});
+
+test("row-scoped commands invoked without a row do nothing", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+	};
+	const extension = loadExtensionWith(createFakeVscode(state));
+	activateFake(extension);
+
+	for (const id of ["pi.session.rename", "pi.session.delete", "pi.extension.update", "pi.extension.uninstall"]) {
+		await state.commands.get(id)(undefined);
+	}
+
+	assert.deepEqual(state.inputBoxes, [], "no prompt opens");
+	assert.deepEqual(state.errors, [], "no error is reported");
+	assert.deepEqual(state.warnings, [], "no confirmation is asked");
+	assert.deepEqual(state.messages, [], "nothing is announced");
+	assert.deepEqual(state.terminals, [], "no terminal is opened");
+	assert.deepEqual(state.sentText, [], "no session receives input");
+});
+
+test("a cancelled install warns, refreshes the list, and reloads nothing", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { root, sessionsDir } = setup(t, { workspacePath });
+	const fakeBinary = join(root, "pi-slow");
+	writeFileSync(fakeBinary, '#!/bin/sh\ntrap "" TERM\nsleep 30\n', { mode: 0o755 });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: fakeBinary,
+		inputBox: "npm:pi-cancelled",
+	};
+	const extension = loadExtensionWith(createFakeVscode(state));
+	const updates = activateFake(extension);
+
+	await state.commands.get("pi.session.open")({
+		filePath: join(sessionsDir, "s.jsonl"),
+		label: "s",
+		cwd: workspacePath,
+	});
+	const provider = state.views[1].options.treeDataProvider;
+	const [workspaceGroup] = await provider.getChildren();
+	await provider.getChildren(workspaceGroup);
+
+	writeFileSync(
+		join(workspacePath, ".pi", "settings.json"),
+		JSON.stringify({ packages: ["npm:local-tool", "npm:pi-cancelled"] }),
+	);
+
+	const pending = state.commands.get("pi.extension.install")(workspaceGroup);
+	setTimeout(() => state.cancelProgress(), 150);
+	await pending;
+
+	assert.match(state.warnings.at(-1), /cancelled/);
+	assert.equal(state.errors.length, 0, "a cancellation is not a failure");
+	assert.equal(state.sentText.includes("/reload"), false, "a cancelled install must not reload sessions");
+	assert.equal(updates.invalidated, 0);
+
+	const rows = await provider.getChildren(workspaceGroup);
+	assert.ok(
+		rows.some((row) => row.label === "npm:pi-cancelled"),
+		"the list is refreshed from disk after a cancelled install",
+	);
 });

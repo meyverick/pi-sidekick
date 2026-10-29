@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import { messageOf } from "./errors";
 import { getAgentDir, getGlobalSettingsPath, getWorkspaceSettingsPath } from "./pi/paths";
 import { installArgs, normalizeInstallSource, removeArgs, updateArgs } from "./pi/commands";
-import { runPi, type PiExecutableResolver } from "./pi/executable";
+import { runPi, MUTATING_TIMEOUT_MS, type PiExecutableResolver } from "./pi/executable";
 import { listPackages, type PiPackageEntry, type PiScope } from "./pi/settings";
 import type { UpdateInfo } from "./pi/updates";
 import type { SessionTerminalManager } from "./terminal-manager";
@@ -127,15 +127,21 @@ export function installPackage(group: ScopeGroupItem, deps: PackageActionDeps): 
 
 		await withExecutable(deps, scope, async (executable) => {
 			await vscode.window.withProgress(
-				{ location: vscode.ProgressLocation.Notification, title: `Installing ${source}…` },
-				async () => {
+				{ location: vscode.ProgressLocation.Notification, title: `Installing ${source}…`, cancellable: true },
+				async (_progress, token) => {
 					try {
-						await runPi(executable, installArgs(source, scope), deps.workspaceRoot());
+						await runPi(executable, installArgs(source, scope), deps.workspaceRoot(), MUTATING_TIMEOUT_MS, token);
 						deps.provider.refresh();
 						deps.updates.invalidate();
 						deps.terminals.reloadSessions();
 						void vscode.window.showInformationMessage(`Installed ${source}.`);
 					} catch (error) {
+						// A cancelled install may be half applied: show what is on disk.
+						deps.provider.refresh();
+						if (token.isCancellationRequested) {
+							void vscode.window.showWarningMessage(`Install of ${source} cancelled.`);
+							return;
+						}
 						void vscode.window.showErrorMessage(`Install failed: ${messageOf(error)}`);
 					}
 				},
@@ -148,15 +154,20 @@ export function updatePackage(item: PiPackageItem, deps: PackageActionDeps): The
 	const source = item.entry.source;
 	return withExecutable(deps, item.entry.scope, async (executable) => {
 		await vscode.window.withProgress(
-			{ location: vscode.ProgressLocation.Notification, title: `Updating ${source}…` },
-			async () => {
+			{ location: vscode.ProgressLocation.Notification, title: `Updating ${source}…`, cancellable: true },
+			async (_progress, token) => {
 				try {
-					await runPi(executable, updateArgs(source), deps.workspaceRoot());
+					await runPi(executable, updateArgs(source), deps.workspaceRoot(), MUTATING_TIMEOUT_MS, token);
 					deps.provider.refresh();
 					deps.updates.invalidate();
 					deps.terminals.reloadSessions();
 					void vscode.window.showInformationMessage(`Updated ${source}.`);
 				} catch (error) {
+					deps.provider.refresh();
+					if (token.isCancellationRequested) {
+						void vscode.window.showWarningMessage(`Update of ${source} cancelled.`);
+						return;
+					}
 					void vscode.window.showErrorMessage(`Update failed: ${messageOf(error)}`);
 				}
 			},
@@ -174,14 +185,24 @@ export async function uninstallPackage(item: PiPackageItem, deps: PackageActionD
 	if (confirmation !== "Uninstall") return;
 
 	await withExecutable(deps, item.entry.scope, async (executable) => {
-		try {
-			await runPi(executable, removeArgs(source, item.entry.scope), deps.workspaceRoot());
-			deps.provider.refresh();
-			deps.updates.invalidate();
-			deps.terminals.reloadSessions();
-			void vscode.window.showInformationMessage(`Uninstalled ${source}.`);
-		} catch (error) {
-			void vscode.window.showErrorMessage(`Uninstall failed: ${messageOf(error)}`);
-		}
+		await vscode.window.withProgress(
+			{ location: vscode.ProgressLocation.Notification, title: `Uninstalling ${source}…`, cancellable: true },
+			async (_progress, token) => {
+				try {
+					await runPi(executable, removeArgs(source, item.entry.scope), deps.workspaceRoot(), MUTATING_TIMEOUT_MS, token);
+					deps.provider.refresh();
+					deps.updates.invalidate();
+					deps.terminals.reloadSessions();
+					void vscode.window.showInformationMessage(`Uninstalled ${source}.`);
+				} catch (error) {
+					deps.provider.refresh();
+					if (token.isCancellationRequested) {
+						void vscode.window.showWarningMessage(`Uninstall of ${source} cancelled.`);
+						return;
+					}
+					void vscode.window.showErrorMessage(`Uninstall failed: ${messageOf(error)}`);
+				}
+			},
+		);
 	});
 }

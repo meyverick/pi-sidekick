@@ -17,6 +17,8 @@ export default function sessionBridge(pi) {
 	const terminalId = process.env.PI_VSCODE_TERMINAL_ID;
 	const identityDir = process.env.PI_VSCODE_IDENTITY_DIR;
 	if (!terminalId || !identityDir) return;
+	// The id names a file; path syntax would escape the identity directory.
+	if (!/^[A-Za-z0-9_-]{1,64}$/.test(terminalId)) return;
 
 	/** @param {{ reason?: string, previousSessionFile?: string }} event */
 	/** @param {{ sessionManager?: { getSessionFile?: () => string | undefined } }} ctx */

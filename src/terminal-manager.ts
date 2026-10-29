@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { sessionArgs } from "./pi/commands";
 import type { PiExecutableResolver } from "./pi/executable";
-import { forgetTerminalReport, readTerminalReport } from "./pi/identity-report";
+import { forgetTerminalReport, readTerminalReport, sweepTerminalReports } from "./pi/identity-report";
 
 export interface OpenSessionInput {
 	cwd: string;
@@ -48,6 +48,8 @@ export class SessionTerminalManager implements vscode.Disposable {
 			this.terminals.delete(terminal);
 			forgetTerminalReport(this.identityDir, tracked.terminalId);
 		});
+		// A window that dies without closing its terminals leaves their reports behind.
+		sweepTerminalReports(this.identityDir);
 		this.adoptExistingTerminals();
 	}
 

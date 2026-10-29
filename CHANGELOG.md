@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.1.1 - 2026-10-28
+
 ### Added
 
+- Cancel a running package operation or pi self-update from its progress
+  notification: the CLI process group is terminated and the outcome is reported
+  as cancelled, with the package list refreshed from disk.
 - Delete a session from its context menu: the file moves to the platform trash,
   and the action is refused while that session is running in a terminal.
 - Pi activity-bar container with a Sessions view and a Pi Extensions view.
@@ -19,6 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Start the Pi Extensions and Pi Config views collapsed in the Pi container on
+  first install, leaving the Sessions view expanded.
+- Confine session reports to the extension's identity directory by validating the
+  terminal identifier, and sweep reports older than seven days at activation.
+- Probe PATH candidates in order and stop at the first match, and reuse a failed
+  lookup for five seconds, so a cold resolve costs one probe and repeated actions
+  no longer respawn a login shell.
+- Revalidate npm registry metadata with a conditional request and keep the
+  validator across windows, so an unchanged package costs a 304 instead of a
+  full manifest.
 - Reuse a session summary while its file's size and modification time are
   unchanged, and produce one listing at a time, so a Sessions refresh costs work
   proportional to what changed instead of to the whole corpus.
@@ -38,6 +53,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Do nothing, instead of raising an error, when Rename, Delete, Update, or
+  Uninstall is invoked from the Command Palette with no selected row.
+- Escalate a terminated CLI process group from SIGTERM to SIGKILL after two
+  seconds, so a process that ignores the polite signal cannot outlive the
+  operation.
 - Order SemVer prerelease identifiers numerically, so `1.4.0-beta.2` ranks below
   `1.4.0-beta.10`.
 - Allow renaming a session whose terminal process has exited, and keep a

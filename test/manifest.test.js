@@ -33,6 +33,12 @@ test("the activity bar exposes both views", () => {
 	);
 });
 
+test("only the Sessions view starts expanded", () => {
+	const views = manifest.contributes.views["pi-container"];
+	const collapsed = views.filter((view) => view.visibility === "collapsed").map((view) => view.id);
+	assert.deepEqual(collapsed, ["pi.extensionsView", "pi.configView"]);
+});
+
 test("the extension declares no runtime dependencies", () => {
 	assert.deepEqual(manifest.dependencies ?? {}, {});
 });

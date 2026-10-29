@@ -24,6 +24,8 @@ export interface ExecutableDeps {
 	platform: NodeJS.Platform;
 	exists: (candidate: string) => Promise<boolean>;
 	runShell: (file: string, args: string[]) => Promise<string>;
+	/** Injectable so a negative-cache window can be tested without waiting. */
+	now?: () => number;
 }
 
 export function defaultDeps(): ExecutableDeps {
@@ -42,13 +44,15 @@ export function defaultDeps(): ExecutableDeps {
 			const stdout = await execFileAsync(file, args, { timeout: PROBE_TIMEOUT_MS });
 			return String(stdout);
 		},
+		now: () => Date.now(),
 	};
 }
 
 /**
- * Scans a PATH value for an executable, honouring the platform separator. The
- * candidates are probed concurrently and then read in order, so precedence is
- * preserved while the awaits overlap.
+ * Scans a PATH value for an executable, honouring the platform separator.
+ * Candidates are probed one at a time in PATH order and the scan stops at the
+ * first match, so the earliest directory wins and a hit near the front costs
+ * one probe instead of one per entry.
  */
 export async function findOnPath(
 	name: string,
@@ -67,10 +71,10 @@ export async function findOnPath(
 		}
 	}
 
-	const checks = await Promise.all(
-		candidates.map(async (candidate) => ((await exists(candidate)) ? candidate : undefined)),
-	);
-	return checks.find((candidate) => candidate !== undefined);
+	for (const candidate of candidates) {
+		if (await exists(candidate)) return candidate;
+	}
+	return undefined;
 }
 
 function shellProbe(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): { file: string; args: string[] } {
@@ -93,23 +97,33 @@ function firstLine(output: string): string | undefined {
  * installing pi later recovers without reloading the window. Concurrent calls
  * share one probe, and a probe that lands after `invalidate()` is discarded.
  */
+/** A failed lookup costs a login-shell spawn; do not repeat it immediately. */
+const NOT_FOUND_TTL_MS = 5_000;
+
 export class PiExecutableResolver {
 	private cached: string | undefined;
 	private inFlight: Promise<string> | undefined;
 	private inFlightKey: string | undefined;
+	private failed: { at: number; error: Error } | undefined;
 	private generation = 0;
 
 	constructor(private readonly deps: ExecutableDeps = defaultDeps()) {}
 
 	invalidate(): void {
 		this.cached = undefined;
+		this.failed = undefined;
 		this.inFlight = undefined;
 		this.inFlightKey = undefined;
 		this.generation += 1;
 	}
 
+	private now(): number {
+		return (this.deps.now ?? Date.now)();
+	}
+
 	async resolve(configuredPath: string): Promise<string> {
 		if (this.cached) return this.cached;
+		if (this.failed && this.now() - this.failed.at < NOT_FOUND_TTL_MS) throw this.failed.error;
 
 		const key = configuredPath.trim();
 		if (this.inFlight && this.inFlightKey === key) return this.inFlight;
@@ -119,8 +133,17 @@ export class PiExecutableResolver {
 		attempt = this.resolveUncached(key)
 			.then((found) => {
 				// A setting change during a slow login-shell probe must win.
-				if (generation === this.generation) this.cached = found;
+				if (generation === this.generation) {
+					this.cached = found;
+					this.failed = undefined;
+				}
 				return found;
+			})
+			.catch((error: unknown) => {
+				if (generation === this.generation && error instanceof PiExecutableNotFoundError) {
+					this.failed = { at: this.now(), error };
+				}
+				throw error;
 			})
 			.finally(() => {
 				if (this.inFlight === attempt) {
@@ -158,20 +181,35 @@ export class PiExecutableResolver {
 	}
 }
 
-function killProcessTree(child: ChildProcess): void {
-	const pid = child.pid;
-	if (pid === undefined) return;
+/** Structural form of vscode.CancellationToken, so this module stays UI-free. */
+export interface CancellationLike {
+	readonly isCancellationRequested: boolean;
+	onCancellationRequested(listener: () => void): { dispose(): void };
+}
+
+/** How long a terminated process group gets before it is killed outright. */
+const KILL_GRACE_MS = 2_000;
+
+function signalTree(child: ChildProcess, pid: number, signal: NodeJS.Signals): void {
 	try {
 		// The child leads its own group (detached), so the signal reaches npm too.
-		if (process.platform === "win32") child.kill("SIGTERM");
-		else process.kill(-pid, "SIGTERM");
+		if (process.platform === "win32") child.kill(signal);
+		else process.kill(-pid, signal);
 	} catch {
 		try {
-			child.kill("SIGTERM");
+			child.kill(signal);
 		} catch {
 			// Already gone.
 		}
 	}
+}
+
+function killProcessTree(child: ChildProcess): void {
+	const pid = child.pid;
+	if (pid === undefined) return;
+	signalTree(child, pid, "SIGTERM");
+	// A wedged npm can ignore SIGTERM; the caller has already given up on it.
+	setTimeout(() => signalTree(child, pid, "SIGKILL"), KILL_GRACE_MS).unref();
 }
 
 function collector() {
@@ -201,8 +239,15 @@ export function runPi(
 	args: string[],
 	cwd?: string,
 	timeoutMs: number = MUTATING_TIMEOUT_MS,
+	cancel?: CancellationLike,
 ): Promise<string> {
+	const label = `pi ${args[0] ?? ""}`;
 	return new Promise((resolve, reject) => {
+		if (cancel?.isCancellationRequested) {
+			reject(new Error(`${label} was cancelled`));
+			return;
+		}
+
 		const child = spawn(executable, args, {
 			cwd,
 			stdio: ["ignore", "pipe", "pipe"],
@@ -211,21 +256,31 @@ export function runPi(
 		const stdout = collector();
 		const stderr = collector();
 		let settled = false;
-
-		const timer = setTimeout(() => {
-			if (settled) return;
-			settled = true;
-			killProcessTree(child);
-			const budget = timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`;
-			reject(new Error(`pi ${args[0] ?? ""} timed out after ${budget}`));
-		}, timeoutMs);
+		let subscription: { dispose(): void } | undefined;
+		let timer: NodeJS.Timeout | undefined;
 
 		const finish = (action: () => void): void => {
 			if (settled) return;
 			settled = true;
-			clearTimeout(timer);
+			if (timer) clearTimeout(timer);
+			subscription?.dispose();
 			action();
 		};
+
+		subscription = cancel?.onCancellationRequested(() => {
+			finish(() => {
+				killProcessTree(child);
+				reject(new Error(`${label} was cancelled`));
+			});
+		});
+
+		timer = setTimeout(() => {
+			finish(() => {
+				killProcessTree(child);
+				const budget = timeoutMs >= 1000 ? `${Math.round(timeoutMs / 1000)}s` : `${timeoutMs}ms`;
+				reject(new Error(`${label} timed out after ${budget}`));
+			});
+		}, timeoutMs);
 
 		child.stdout?.on("data", (chunk: Buffer) => stdout.push(chunk));
 		child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));

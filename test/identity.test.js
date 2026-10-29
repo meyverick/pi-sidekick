@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
+const { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -9,6 +9,8 @@ const {
 	forgetTerminalReport,
 	parseReport,
 	readTerminalReport,
+	reportFileName,
+	sweepTerminalReports,
 } = require("../dist/pi/identity-report.js");
 
 function tempDir(t) {
@@ -115,4 +117,62 @@ test("a bridge write that fails never throws into the session", async (t) => {
 	await handlers.session_start({ reason: "startup" }, { sessionManager: { getSessionFile: () => "/s.jsonl" } });
 	// Reaching this line without a rejection is the assertion.
 	assert.equal(typeof handlers.session_start, "function");
+});
+
+test("a report name cannot leave the identity directory", (t) => {
+	const parent = tempDir(t);
+	const dir = join(parent, "identity");
+	mkdirSync(dir);
+	const victim = join(parent, "victim.json");
+	writeFileSync(victim, JSON.stringify({ terminalId: "victim", sessionFile: "/v.jsonl", reason: "new" }));
+
+	assert.equal(reportFileName("../victim"), undefined);
+	assert.equal(reportFileName("a/b"), undefined);
+	assert.equal(reportFileName("term-1"), "term-1.json");
+
+	assert.equal(readTerminalReport(dir, "../victim"), undefined);
+	forgetTerminalReport(dir, "../victim");
+	assert.equal(JSON.parse(readFileSync(victim, "utf8")).terminalId, "victim");
+});
+
+test("the bridge ignores an identifier that carries path syntax", async (t) => {
+	const parent = tempDir(t);
+	const dir = join(parent, "identity");
+	mkdirSync(dir);
+
+	process.env.PI_VSCODE_TERMINAL_ID = "../escaped";
+	process.env.PI_VSCODE_IDENTITY_DIR = dir;
+	t.after(() => {
+		delete process.env.PI_VSCODE_TERMINAL_ID;
+		delete process.env.PI_VSCODE_IDENTITY_DIR;
+	});
+
+	const bridge = await import(pathToFileURL(join(__dirname, "..", "bridge", "pi-session-bridge.js")).href);
+	const handlers = {};
+	bridge.default({ on: (event, handler) => { handlers[event] = handler; } });
+	if (handlers.session_start) {
+		await handlers.session_start({ reason: "startup" }, { sessionManager: { getSessionFile: () => "/s.jsonl" } });
+	}
+
+	assert.deepEqual(readdirSync(dir), []);
+	assert.deepEqual(readdirSync(parent).sort(), ["identity"]);
+});
+
+test("sweeps reports older than seven days", (t) => {
+	const dir = tempDir(t);
+	const day = 24 * 60 * 60 * 1000;
+	const report = (age) =>
+		JSON.stringify({ terminalId: "t", sessionFile: null, reason: "new", updatedAt: new Date(Date.now() - age).toISOString() });
+
+	writeFileSync(join(dir, "old.json"), report(7 * day + 60_000));
+	writeFileSync(join(dir, "fresh.json"), report(7 * day - 60_000));
+	writeFileSync(join(dir, "garbage.json"), "{ not json");
+	writeFileSync(join(dir, "note.txt"), "keep");
+
+	sweepTerminalReports(dir);
+	assert.deepEqual(readdirSync(dir).sort(), ["fresh.json", "garbage.json", "note.txt"]);
+});
+
+test("sweeping a missing directory does not throw", (t) => {
+	sweepTerminalReports(join(tempDir(t), "missing"));
 });

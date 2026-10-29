@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { join } from "node:path";
 import { messageOf } from "./errors";
 import { PiExecutableResolver } from "./pi/executable";
+import { mementoValidators } from "./pi/updates";
 import { ConfigTreeProvider } from "./config-view";
 import { SessionsTreeProvider, SessionItem, deleteSession, renameSession } from "./sessions-view";
 import {
@@ -47,6 +48,7 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			resolver,
 			configuredPath: configuredExecutablePath,
 			workspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+			validators: mementoValidators(context.globalState),
 		});
 	const extensions = new ExtensionsTreeProvider(updates);
 	const config = new ConfigTreeProvider();
@@ -133,15 +135,21 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			},
 		),
 
-		vscode.commands.registerCommand("pi.session.rename", (item: SessionItem) => renameSession(item, renameDeps)),
-		vscode.commands.registerCommand("pi.session.delete", (item: SessionItem) => deleteSession(item, renameDeps)),
+		vscode.commands.registerCommand("pi.session.rename", (item: SessionItem | undefined) =>
+			item instanceof SessionItem ? renameSession(item, renameDeps) : undefined,
+		),
+		vscode.commands.registerCommand("pi.session.delete", (item: SessionItem | undefined) =>
+			item instanceof SessionItem ? deleteSession(item, renameDeps) : undefined,
+		),
 
 		vscode.commands.registerCommand("pi.extension.install", (item: ScopeGroupItem) =>
 			item instanceof ScopeGroupItem ? installPackage(item, packageDeps) : undefined,
 		),
-		vscode.commands.registerCommand("pi.extension.update", (item: PiPackageItem) => updatePackage(item, packageDeps)),
-		vscode.commands.registerCommand("pi.extension.uninstall", (item: PiPackageItem) =>
-			uninstallPackage(item, packageDeps),
+		vscode.commands.registerCommand("pi.extension.update", (item: PiPackageItem | undefined) =>
+			item instanceof PiPackageItem ? updatePackage(item, packageDeps) : undefined,
+		),
+		vscode.commands.registerCommand("pi.extension.uninstall", (item: PiPackageItem | undefined) =>
+			item instanceof PiPackageItem ? uninstallPackage(item, packageDeps) : undefined,
 		),
 		vscode.commands.registerCommand("pi.self.update", () =>
 			updatePi({ resolver, configuredPath: configuredExecutablePath, updates, terminals }),

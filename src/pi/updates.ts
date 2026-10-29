@@ -94,12 +94,12 @@ export function parseInstalledVersion(manifest: unknown): string | undefined {
 export function installedManifestPath(entry: PiPackageEntry, roots: { agentDir: string; cwd?: string }): string | undefined {
 	const name = npmNameOf(entry.source);
 	if (!name) return undefined;
-	const root =
-		entry.scope === "workspace"
-			? roots.cwd
-				? join(roots.cwd, ".pi", "npm")
-				: undefined
-			: join(roots.agentDir, "npm");
+	let root: string | undefined;
+	if (entry.scope !== "workspace") {
+		root = join(roots.agentDir, "npm");
+	} else if (roots.cwd) {
+		root = join(roots.cwd, ".pi", "npm");
+	}
 	if (!root) return undefined;
 	return join(root, "node_modules", name, "package.json");
 }
@@ -116,32 +116,86 @@ export function registryPackageUrl(packageName: string): string {
 	return `https://registry.npmjs.org/${packageName.startsWith("@") ? packageName.replace("/", "%2F") : packageName}/latest`;
 }
 
+/** What the registry said last time, so the next request can be conditional. */
+export interface RegistryValidator {
+	etag: string;
+	version: string;
+}
+
+export interface ValidatorStore {
+	get(packageName: string): RegistryValidator | undefined;
+	set(packageName: string, validator: RegistryValidator): void;
+}
+
+/** Just enough of vscode.Memento to persist validators without importing the API. */
+export interface ValidatorMemento {
+	get<T>(key: string): T | undefined;
+	update(key: string, value: Record<string, RegistryValidator>): void;
+}
+
 type FetchLike = (
 	url: string,
 	init?: { signal?: AbortSignal; headers?: Record<string, string> },
-) => Promise<{ ok: boolean; json(): Promise<unknown>; body?: { cancel?(): Promise<void> } | null }>;
+) => Promise<{
+	ok: boolean;
+	status?: number;
+	headers?: { get(name: string): string | null };
+	json(): Promise<unknown>;
+	body?: { cancel?(): Promise<void> } | null;
+}>;
 
 /**
  * Reads the registry's `latest` tag, returning undefined on any failure. The
- * abbreviated metadata type keeps the response to the fields this needs.
+ * abbreviated metadata type keeps the response to the fields this needs. A
+ * stored validator makes the next request conditional: a 304 keeps the version
+ * already known instead of downloading the manifest again.
  */
-export function createRegistryFetcher(fetchImpl: FetchLike, timeoutMs = 5000): FetchLatest {
+export function createRegistryFetcher(
+	fetchImpl: FetchLike,
+	validators?: ValidatorStore,
+	timeoutMs = 5000,
+): FetchLatest {
 	return async (packageName) => {
+		const known = validators?.get(packageName);
+		const headers: Record<string, string> = { Accept: "application/vnd.npm.install-v1+json" };
+		if (known) headers["If-None-Match"] = known.etag;
+
 		try {
 			const response = await fetchImpl(registryPackageUrl(packageName), {
 				signal: AbortSignal.timeout(timeoutMs),
-				headers: { Accept: "application/vnd.npm.install-v1+json" },
+				headers,
 			});
+			if (response.status === 304) {
+				await response.body?.cancel?.();
+				return known?.version;
+			}
 			if (!response.ok) {
 				// Nothing will read this body; release the socket.
 				await response.body?.cancel?.();
 				return undefined;
 			}
 			const body = await response.json();
-			return parseInstalledVersion(body);
+			const version = parseInstalledVersion(body);
+			const etag = response.headers?.get("etag");
+			if (version && etag && validators) validators.set(packageName, { etag, version });
+			return version;
 		} catch {
 			return undefined;
 		}
+	};
+}
+
+const VALIDATORS_KEY = "pi.registryValidators";
+
+/** Persists registry validators in the extension's global storage, across windows. */
+export function mementoValidators(memento: ValidatorMemento): ValidatorStore {
+	let cache = { ...(memento.get<Record<string, RegistryValidator>>(VALIDATORS_KEY) ?? {}) };
+	return {
+		get: (packageName) => cache[packageName],
+		set: (packageName, validator) => {
+			cache = { ...cache, [packageName]: validator };
+			void memento.update(VALIDATORS_KEY, cache);
+		},
 	};
 }
 

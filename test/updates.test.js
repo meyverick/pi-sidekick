@@ -10,6 +10,7 @@ const {
 	createRegistryFetcher,
 	findUpdates,
 	installedManifestPath,
+	mementoValidators,
 	npmNameOf,
 	parseInstalledVersion,
 	parseVersionOutput,
@@ -142,6 +143,101 @@ test("the registry fetcher tolerates every failure", async () => {
 		throw new Error("offline");
 	});
 	assert.equal(await offline("tool"), undefined);
+});
+
+test("a stored validator turns the next check into a 304", async () => {
+	const stored = new Map();
+	const store = { get: (name) => stored.get(name), set: (name, value) => stored.set(name, value) };
+	let calls = 0;
+	const fetchImpl = async (_url, init) => {
+		calls += 1;
+		if (calls === 1) {
+			return {
+				ok: true,
+				status: 200,
+				headers: { get: (name) => (name === "etag" ? 'W/"v1"' : null) },
+				json: async () => ({ version: "1.2.0" }),
+			};
+		}
+		assert.equal(init.headers["If-None-Match"], 'W/"v1"');
+		return {
+			ok: false,
+			status: 304,
+			headers: { get: () => null },
+			json: async () => {
+				throw new Error("a 304 carries no body");
+			},
+		};
+	};
+
+	const fetcher = createRegistryFetcher(fetchImpl, store);
+	assert.equal(await fetcher("tool"), "1.2.0");
+	assert.equal(await fetcher("tool"), "1.2.0", "a 304 keeps the known version and is not an error");
+});
+
+test("a response without an ETag stores no validator", async () => {
+	const stored = new Map();
+	const store = { get: (name) => stored.get(name), set: (name, value) => stored.set(name, value) };
+	const sent = [];
+	const fetchImpl = async (_url, init) => {
+		sent.push(init.headers);
+		return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ version: "3.0.0" }) };
+	};
+
+	const fetcher = createRegistryFetcher(fetchImpl, store);
+	assert.equal(await fetcher("tool"), "3.0.0");
+	assert.equal(stored.has("tool"), false);
+	await fetcher("tool");
+	assert.equal(sent[1]["If-None-Match"], undefined, "the next check is a full request");
+});
+
+test("validators persist across windows through global storage", () => {
+	const values = new Map();
+	const memento = {
+		get: (key) => values.get(key),
+		update: (key, value) => {
+			values.set(key, value);
+		},
+	};
+
+	mementoValidators(memento).set("tool", { etag: 'W/"1"', version: "1.0.0" });
+	assert.deepEqual(mementoValidators(memento).get("tool"), { etag: 'W/"1"', version: "1.0.0" });
+});
+
+test("a package in both scopes makes one conditional request per check", async () => {
+	const stored = new Map();
+	const store = { get: (name) => stored.get(name), set: (name, value) => stored.set(name, value) };
+	const sent = [];
+	const fetchImpl = async (_url, init) => {
+		sent.push(init.headers);
+		if (init.headers["If-None-Match"]) {
+			return { ok: false, status: 304, headers: { get: () => null }, json: async () => ({}) };
+		}
+		return {
+			ok: true,
+			status: 200,
+			headers: { get: (name) => (name === "etag" ? 'W/"now"' : null) },
+			json: async () => ({ version: "1.0.0" }),
+		};
+	};
+	const entries = [
+		{ source: "npm:tool", scope: "workspace", kind: "package" },
+		{ source: "npm:tool", scope: "global", kind: "package" },
+	];
+	const options = {
+		agentDir: "/agent",
+		cwd: "/ws",
+		fetchLatest: createRegistryFetcher(fetchImpl, store),
+		readVersion: async () => "1.0.0",
+	};
+
+	await findUpdates(entries, options);
+	assert.equal(sent.length, 1, "one registry question for one package name");
+	assert.equal(sent[0]["If-None-Match"], undefined);
+
+	await findUpdates(entries, options);
+	assert.equal(sent.length, 2);
+	assert.equal(sent[1]["If-None-Match"], 'W/"now"', "the second check is conditional");
 });
 
 test("reports only packages with a newer version", async () => {
