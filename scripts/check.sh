@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# pi-vscode gate (runs at the repo root, which is the package root)
+# pi-sidekick gate (runs at the repo root, which is the package root)
 # Usage: scripts/check.sh [--quick]
 set -euo pipefail
 

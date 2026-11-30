@@ -6,7 +6,7 @@ name: Publish to VS Code Marketplace
 #
 # No PAT needed: publishing uses Marketplace Trusted Publishing (OIDC).
 # The publisher "meyverick" must have a policy naming exactly:
-# repository owner "meyverick", repository "pi-vscode",
+# repository owner "meyverick", repository "pi-sidekick",
 # workflow "publish.yml". Publisher page:
 # https://marketplace.visualstudio.com/manage/publishers/
 
