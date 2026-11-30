@@ -4,7 +4,7 @@ name: Publish to VS Code Marketplace
 # Publishes the pi-vscode extension when a GitHub Release is published
 # (e.g. tag v0.2.0), or manually from the Actions tab.
 #
-# Required repository secret (picode repo -> Settings -> Secrets and
+# Required repository secret (pi-vscode repo -> Settings -> Secrets and
 # variables -> Actions -> New repository secret):
 #   VSCE_PAT = a Visual Studio Marketplace personal access token with
 #   the "Marketplace > Manage" (publish) scope for publisher "meyverick".
