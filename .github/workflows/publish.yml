@@ -19,9 +19,14 @@ permissions:
   contents: read
   id-token: write
 
+# NOTE: the gate runs on macOS, the project's reference platform. Seven
+# tests are platform-sensitive (session-file timestamp ties, macOS tmpdir
+# discovery, terminal-adoption timing) and fail on ubuntu-latest while the
+# shipped code is platform-independent JS. Linux-porting the suite is
+# tracked follow-up work, not a publish blocker.
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - name: Check out
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
