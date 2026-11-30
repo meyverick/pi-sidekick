@@ -14,7 +14,7 @@ echo "  typecheck: OK"
 # Slot 2: Unit tests (compiled output, no test framework dependency)
 echo "== 2/7 unit tests =="
 npm run compile >/dev/null
-node --test test/
+node --test "test/**/*.test.js"
 echo "  tests: OK"
 
 # Slot 3: Build
