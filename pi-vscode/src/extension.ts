@@ -5,6 +5,9 @@ import { PiExecutableResolver } from "./pi/executable";
 import { mementoValidators } from "./pi/updates";
 import { ConfigTreeProvider } from "./config-view";
 import { SessionsTreeProvider, SessionItem, deleteSession, renameSession } from "./sessions-view";
+import { SubagentRunItem } from "./subagent-rows";
+import type { ChildRun } from "./pi/subagent-runs";
+import { SubagentOutputProvider, SUBAGENT_OUTPUT_SCHEME, openRunOutput } from "./subagent-output";
 import {
 	ExtensionsTreeProvider,
 	PiPackageItem,
@@ -15,6 +18,19 @@ import {
 } from "./extensions-view";
 import { SessionTerminalManager, configuredExecutablePath } from "./terminal-manager";
 import { UpdateService, updatePi, type UpdateStatus } from "./update-service";
+
+/**
+ * Normalizes the `pi.subagents.open` argument: the context menu sends the
+ * tree item, while a row click sends the plain run object the row was built
+ * with. Accepts either; anything else is ignored.
+ */
+function asChildRun(item: SubagentRunItem | ChildRun | undefined): ChildRun | undefined {
+	if (item instanceof SubagentRunItem) return item.run;
+	if (item && typeof (item as ChildRun).runId === "string" && typeof (item as ChildRun).sessionFile === "string") {
+		return item as ChildRun;
+	}
+	return undefined;
+}
 
 /** Resolves the folder a new session should run in, asking only when ambiguous. */
 async function pickWorkspaceFolder(): Promise<string | undefined> {
@@ -42,6 +58,7 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 	const bridgePath = join(context.extensionUri.fsPath, "bridge", "pi-session-bridge.js");
 	const terminals = new SessionTerminalManager(resolver, identityDir, bridgePath);
 	const sessions = new SessionsTreeProvider();
+	const subagentOutput = new SubagentOutputProvider();
 	const updates =
 		options?.updates ??
 		new UpdateService({
@@ -99,10 +116,12 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			if (event.affectsConfiguration("pi.executablePath")) resolver.invalidate();
 		}),
 		sessionsView.onDidChangeVisibility((event) => {
+			sessions.setVisible(event.visible);
 			if (!event.visible) return;
 			sessions.refresh();
 			startUpdates();
 		}),
+		vscode.workspace.registerTextDocumentContentProvider(SUBAGENT_OUTPUT_SCHEME, subagentOutput),
 		extensionsView.onDidChangeVisibility((event) => {
 			if (!event.visible) return;
 			extensions.refresh();
@@ -127,7 +146,7 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			"pi.session.open",
 			async (argument: { filePath: string; label: string; cwd: string }) => {
 				try {
-					await terminals.open({ cwd: argument.cwd, label: argument.label, sessionFile: argument.filePath });
+					await terminals.openOrFocus({ cwd: argument.cwd, label: argument.label, sessionFile: argument.filePath });
 					sessions.refresh();
 				} catch (error) {
 					void vscode.window.showErrorMessage(messageOf(error));
@@ -156,6 +175,9 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 		),
 		vscode.commands.registerCommand("pi.updates.refresh", () => updates.invalidate()),
 		vscode.commands.registerCommand("pi.config.refresh", () => config.refresh()),
+		vscode.commands.registerCommand("pi.subagents.open", (item: SubagentRunItem | ChildRun | undefined) =>
+			asChildRun(item) ? openRunOutput(asChildRun(item) as ChildRun) : undefined,
+		),
 	);
 }
 

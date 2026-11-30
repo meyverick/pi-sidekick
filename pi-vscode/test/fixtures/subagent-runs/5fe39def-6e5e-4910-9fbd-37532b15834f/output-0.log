@@ -1,0 +1,36 @@
+Task: list the files in the current directory and report their names back.
+---
+**Output:**
+Write your findings to exactly this path: /home/testuser/.pi/agent/sessions/--private-tmp-picode-probe--/subagent-artifacts/outputs/5fe39def-6e5e-4910-9fbd-37532b15834f/context.md
+This path is authoritative for this run.
+Ignore any other output filename or output path mentioned elsewhere, including output destinations in the system prompt or the task instructions.
+Listing your directory now.
+ls: /private/tmp/picode-probe
+marker.txt
+write: /home/testuser/.pi/agent/sessions/--private-tmp-picode-...
+Successfully wrote to /home/testuser/.pi/agent/sessions/--private-tmp-picode-probe--/subagent-artifacts/outputs/5fe39def-6e5e-4910-9fbd-37532b15834f/context.md
+Listed files and wrote output. Only file: marker.txt.
+```acceptance-report
+{
+  "criteriaSatisfied": [
+    {
+      "id": "criterion-1",
+      "status": "satisfied",
+      "evidence": "Listed /private/tmp/picode-probe via ls (1 entry: marker.txt) and wrote context.md to required output path"
+    }
+  ],
+  "changedFiles": [],
+  "testsAddedOrUpdated": [],
+  "commandsRun": [],
+  "validationOutput": [
+    "ls /private/tmp/picode-probe -> marker.txt"
+  ],
+  "residualRisks": [],
+  "noStagedFiles": true,
+  "diffSummary": "no code changes; wrote context artifact only",
+  "reviewFindings": [
+    "no blockers"
+  ],
+  "manualNotes": "Current directory contains a single file: marker.txt"
+}
+```

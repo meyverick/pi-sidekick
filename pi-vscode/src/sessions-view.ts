@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname } from "node:path";
+import { tmpdir } from "node:os";
 import { messageOf } from "./errors";
 import { getAgentDir, getGlobalSettingsPath, getWorkspaceSessionDir } from "./pi/paths";
 import {
@@ -13,9 +14,33 @@ import {
 } from "./pi/sessions";
 import { readSettingsFile } from "./pi/settings";
 import type { SessionTerminalManager } from "./terminal-manager";
+import {
+	buildModel,
+	createRunCache,
+	discoverRuns,
+	findRunRoots,
+	type ChildRun,
+	type RunFileCache,
+} from "./pi/subagent-runs";
+import {
+	createTurnCache,
+	readTurnBoundaries,
+	readTailBytes,
+	type TurnBoundary,
+	type TurnCache,
+} from "./pi/session-turns";
+import { buildSessionChildren, SubagentRunItem, TurnFolderItem } from "./subagent-rows";
 
 /** A turn streams many writes; collapse them into one rebuild. */
 const WATCH_DEBOUNCE_MS = 750;
+
+/** Active runs keep the view fresh while it is visible. */
+const SUBAGENT_POLL_INTERVAL_MS = 5000;
+
+function hasActiveRun(run: ChildRun): boolean {
+	if ((run.state === "queued" || run.state === "running") && !run.stale) return true;
+	return run.children.some(hasActiveRun);
+}
 
 function relativeTime(timestamp: number): string {
 	const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
@@ -31,8 +56,9 @@ export class SessionItem extends vscode.TreeItem {
 		readonly cwd: string,
 		folderName: string,
 		multipleFolders: boolean,
+		hasChildren = false,
 	) {
-		super(sessionLabel(summary), vscode.TreeItemCollapsibleState.None);
+		super(sessionLabel(summary), hasChildren ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
 
 		const relative = relativeTime(summary.lastActivity);
 		this.id = summary.filePath;
@@ -68,6 +94,20 @@ export interface SessionsProviderOptions {
 	cache?: SessionSummaryCache;
 	/** Injected in tests so reads can be counted or delayed. */
 	readSummary?: SessionSummaryReader;
+	/** Reused across refreshes so unchanged run files are never re-read. */
+	runCache?: RunFileCache;
+	/** Reused across expansions so turn boundaries are read once per session file. */
+	turnCache?: TurnCache;
+	/** Injected in tests; defaults to discovering run files on disk. */
+	listRuns?: (roots: string[]) => ChildRun[] | Promise<ChildRun[]>;
+	/** Injected in tests; defaults to scanning the temp directory. */
+	findRoots?: () => string[];
+	/** Injected in tests; defaults to reading the session file's tail. */
+	readTurns?: (filePath: string) => { boundaries: TurnBoundary[]; truncated: boolean } | undefined | Promise<{ boundaries: TurnBoundary[]; truncated: boolean } | undefined>;
+	env?: NodeJS.ProcessEnv;
+	tmpDir?: string;
+	debounceMs?: number;
+	pollIntervalMs?: number;
 }
 
 /**
@@ -76,24 +116,44 @@ export interface SessionsProviderOptions {
  * up without a manual refresh.
  */
 export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.TreeItem>, vscode.Disposable {
-	private readonly emitter = new vscode.EventEmitter<void>();
+	private readonly emitter = new vscode.EventEmitter<vscode.TreeItem | undefined>();
 	readonly onDidChangeTreeData = this.emitter.event;
 
 	private readonly cache: SessionSummaryCache;
 	private readonly readSummary: SessionSummaryReader | undefined;
+	private readonly runCache: RunFileCache;
+	private readonly turnCache: TurnCache;
 	private watchers: vscode.FileSystemWatcher[] = [];
 	private watchedKey = "";
+	private runWatchers: vscode.FileSystemWatcher[] = [];
+	private runWatchedKey = "";
 	private timer: NodeJS.Timeout | undefined;
+	private pollTimer: NodeJS.Timeout | undefined;
+	private runTimer: NodeJS.Timeout | undefined;
+	private visible = false;
 	private listing: Promise<vscode.TreeItem[]> | undefined;
 	private followUp: Promise<vscode.TreeItem[]> | undefined;
+	private lastSessionItems = new Map<string, SessionItem>();
+	private lastRunsBySession = new Map<string, ChildRun[]>();
+	private lastSessionDirs: string[] = [];
 
-	constructor(options: SessionsProviderOptions = {}) {
+	constructor(private readonly options: SessionsProviderOptions = {}) {
 		this.cache = options.cache ?? new Map();
 		this.readSummary = options.readSummary;
+		this.runCache = options.runCache ?? createRunCache();
+		this.turnCache =
+			options.turnCache ??
+			createTurnCache(
+				(path) => {
+					const stat = statSync(path);
+					return { mtimeMs: stat.mtimeMs, size: stat.size, isFile: stat.isFile() };
+				},
+				readTailBytes,
+			);
 	}
 
 	refresh(): void {
-		this.emitter.fire();
+		this.emitter.fire(undefined);
 	}
 
 	getTreeItem(element: vscode.TreeItem): vscode.TreeItem {
@@ -101,21 +161,27 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.Tree
 	}
 
 	/**
-	 * Never runs two listings at once. A request that arrives mid-listing gets
-	 * one further listing after it, so writes made before the request are
-	 * reflected instead of dropped.
+	 * Never runs two root listings at once. A request that arrives mid-listing
+	 * gets one further listing after it, so writes made before the request are
+	 * reflected instead of dropped. Child rows are built on demand and cheap.
 	 */
-	getChildren(): Promise<vscode.TreeItem[]> {
-		if (!this.listing) return this.startListing();
-		if (!this.followUp) {
-			this.followUp = this.listing
-				.catch(() => [])
-				.then(() => {
-					this.followUp = undefined;
-					return this.startListing();
-				});
+	async getChildren(element?: vscode.TreeItem): Promise<vscode.TreeItem[]> {
+		if (element === undefined) {
+			if (!this.listing) return this.startListing();
+			if (!this.followUp) {
+				this.followUp = this.listing
+					.catch(() => [])
+					.then(() => {
+						this.followUp = undefined;
+						return this.startListing();
+					});
+			}
+			return this.followUp;
 		}
-		return this.followUp;
+		if (element instanceof SessionItem) return this.getSessionChildren(element.summary.filePath);
+		if (element instanceof TurnFolderItem) return element.children;
+		if (element instanceof SubagentRunItem) return element.run.children.map((child) => new SubagentRunItem(child));
+		return [];
 	}
 
 	private startListing(): Promise<vscode.TreeItem[]> {
@@ -145,6 +211,7 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.Tree
 		}
 
 		this.pruneCache([...targets.keys()]);
+		this.lastSessionDirs = [...targets.keys()];
 
 		const rows: SessionRow[] = [];
 		await Promise.all(
@@ -157,9 +224,36 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.Tree
 		);
 
 		this.ensureWatchers([...targets.keys()]);
+
+		// Child runs ride along with their session: discover once per listing,
+		// group by session file, and mark sessions that can expand.
+		const roots = this.findRoots();
+		this.ensureRunWatchers(roots);
+		let runs: ChildRun[] = [];
+		try {
+			runs = await this.listRuns(roots);
+		} catch {
+			// Run discovery must never break the sessions list.
+			runs = [];
+		}
+		const groups = buildModel(runs, [...targets.keys()]);
+		this.lastRunsBySession = new Map(groups.map((group) => [group.sessionFile, group.runs]));
+
 		rows.sort((a, b) => b.summary.lastActivity - a.summary.lastActivity);
 		const multipleFolders = folders.length > 1;
-		return rows.map((row) => new SessionItem(row.summary, row.cwd, row.folderName, multipleFolders));
+		const items = rows.map(
+			(row) =>
+				new SessionItem(
+					row.summary,
+					row.cwd,
+					row.folderName,
+					multipleFolders,
+					(this.lastRunsBySession.get(row.summary.filePath) ?? []).length > 0,
+				),
+		);
+		this.lastSessionItems = new Map(items.map((item) => [item.summary.filePath, item]));
+		this.armPollTimer(groups.some((group) => group.runs.some(hasActiveRun)));
+		return items;
 	}
 
 	/** Drops summaries whose directory no longer belongs to the workspace. */
@@ -172,8 +266,15 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.Tree
 
 	dispose(): void {
 		this.clearTimer();
+		this.clearPollTimer();
+		this.clearRunTimer();
 		this.disposeWatchers();
+		this.disposeRunWatchers();
 		this.cache.clear();
+		this.runCache.clear();
+		this.turnCache.entries.clear();
+		this.lastSessionItems.clear();
+		this.lastRunsBySession.clear();
 		this.listing = undefined;
 		this.followUp = undefined;
 		this.emitter.dispose();
@@ -219,6 +320,160 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<vscode.Tree
 		if (this.timer) {
 			clearTimeout(this.timer);
 			this.timer = undefined;
+		}
+	}
+
+	/** Children of one expanded session, grouped by turn. Reads the turn
+	 * boundaries on demand so collapsed sessions never touch session files. */
+	private async getSessionChildren(sessionFile: string): Promise<vscode.TreeItem[]> {
+		let runs = this.lastRunsBySession.get(sessionFile);
+		if (runs === undefined) {
+			const discovered = await this.listRuns(this.findRoots());
+			runs = discovered.filter((run) => run.sessionFile === sessionFile);
+		}
+		if (runs.length === 0) return [];
+		const turns = await this.readTurns(sessionFile);
+		return buildSessionChildren(sessionFile, runs, turns ?? undefined);
+	}
+
+	private findRoots(): string[] {
+		if (this.options.findRoots) return this.options.findRoots();
+		return findRunRoots(this.options.env ?? process.env, this.options.tmpDir ?? tmpdir());
+	}
+
+	private listRuns(roots: string[]): ChildRun[] | Promise<ChildRun[]> {
+		if (this.options.listRuns) return this.options.listRuns(roots);
+		return discoverRuns(roots, this.runCache);
+	}
+
+	private async readTurns(filePath: string): Promise<TurnBoundary[] | undefined> {
+		if (this.options.readTurns) {
+			const result = await this.options.readTurns(filePath);
+			return result?.boundaries;
+		}
+		return readTurnBoundaries(filePath, this.turnCache)?.boundaries;
+	}
+
+	private runSignature(runs: ChildRun[] | undefined): string {
+		if (!runs || runs.length === 0) return "";
+		const parts: string[] = [];
+		const walk = (run: ChildRun): void => {
+			parts.push(`${run.runId}:${run.state}:${run.stale ? 1 : 0}`);
+			[...run.children]
+				.sort((a, b) => (a.runId < b.runId ? -1 : 1))
+				.forEach(walk);
+		};
+		[...runs].sort((a, b) => (a.runId < b.runId ? -1 : 1)).forEach(walk);
+		return parts.join("|");
+	}
+
+	/**
+	 * Refreshes only the sessions whose runs changed. A session that gained
+	 * or lost all of its runs changes shape, so the whole tree rebuilds.
+	 */
+	private async refreshRuns(): Promise<void> {
+		const roots = this.findRoots();
+		this.ensureRunWatchers(roots);
+		let runs: ChildRun[];
+		try {
+			runs = await this.listRuns(roots);
+		} catch {
+			return;
+		}
+		const groups = buildModel(runs, this.lastSessionDirs);
+		const next = new Map(groups.map((group) => [group.sessionFile, group.runs]));
+		const expandable = (map: Map<string, ChildRun[]>): Set<string> =>
+			new Set([...map.keys()].filter((key) => (map.get(key) ?? []).length > 0));
+		const before = expandable(this.lastRunsBySession);
+		const after = expandable(next);
+		const structural = before.size !== after.size || [...before].some((key) => !after.has(key));
+		const previous = this.lastRunsBySession;
+		this.lastRunsBySession = next;
+		if (structural) {
+			this.refresh();
+			return;
+		}
+		for (const [file, item] of this.lastSessionItems) {
+			const changed = this.runSignature(previous.get(file)) !== this.runSignature(next.get(file));
+			if (changed && next.get(file)?.length) this.emitter.fire(item);
+		}
+		this.armPollTimer(this.hasActiveRuns(next));
+	}
+
+	private hasActiveRuns(groups: Map<string, ChildRun[]>): boolean {
+		const active = (run: ChildRun): boolean =>
+			((run.state === "queued" || run.state === "running") && !run.stale) || run.children.some(active);
+		for (const runs of groups.values()) {
+			if (runs.some(active)) return true;
+		}
+		return false;
+	}
+
+	/** Called by the view's visibility handler; polling runs only while visible. */
+	setVisible(visible: boolean): void {
+		this.visible = visible;
+		if (visible) {
+			this.refresh();
+		} else {
+			this.clearPollTimer();
+		}
+	}
+
+	private armPollTimer(active: boolean): void {
+		if (!active || !this.visible || this.pollTimer) return;
+		const interval = this.options.pollIntervalMs ?? SUBAGENT_POLL_INTERVAL_MS;
+		this.pollTimer = setTimeout(() => {
+			this.pollTimer = undefined;
+			this.refresh();
+		}, interval);
+	}
+
+	private clearPollTimer(): void {
+		if (this.pollTimer) {
+			clearTimeout(this.pollTimer);
+			this.pollTimer = undefined;
+		}
+	}
+
+	private ensureRunWatchers(roots: string[]): void {
+		const infos = roots.map((root) => ({ root, exists: existsSync(root) }));
+		const key = infos.map((info) => `${info.root}:${info.exists}`).join("|");
+		if (key === this.runWatchedKey) return;
+
+		this.disposeRunWatchers();
+		this.runWatchedKey = key;
+
+		for (const info of infos) {
+			if (!info.exists) continue;
+			const watcher = vscode.workspace.createFileSystemWatcher(
+				new vscode.RelativePattern(vscode.Uri.file(info.root), "*/status.json"),
+			);
+			const schedule = (): void => this.scheduleRunRefresh();
+			watcher.onDidChange(schedule);
+			watcher.onDidCreate(schedule);
+			watcher.onDidDelete(schedule);
+			this.runWatchers.push(watcher);
+		}
+	}
+
+	private disposeRunWatchers(): void {
+		for (const watcher of this.runWatchers) watcher.dispose();
+		this.runWatchers = [];
+	}
+
+	private scheduleRunRefresh(): void {
+		this.clearRunTimer();
+		const debounceMs = this.options.debounceMs ?? WATCH_DEBOUNCE_MS;
+		this.runTimer = setTimeout(() => {
+			this.runTimer = undefined;
+			void this.refreshRuns();
+		}, debounceMs);
+	}
+
+	private clearRunTimer(): void {
+		if (this.runTimer) {
+			clearTimeout(this.runTimer);
+			this.runTimer = undefined;
 		}
 	}
 }

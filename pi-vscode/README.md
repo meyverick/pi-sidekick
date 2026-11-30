@@ -18,9 +18,19 @@ The Pi icon in the activity bar holds two views.
 
 **Sessions** lists the pi sessions recorded for the open folder, newest first,
 labelled with the session's name or, when it has none, an excerpt of its first
-message. Clicking one opens it in an editor tab, next to your files. The `+`
+message. Clicking one opens it in an editor tab, next to your files, or
+focuses its tab when that session is already open in this window. The `+`
 button opens a new session. With several folders open, the view lists sessions
-from each and the new-session button asks which folder to use.
+from each and the new-session button asks which folder to use. A session that
+delegated background work expands to show its child runs: the current turn's
+runs directly, older turns grouped in an "Earlier turns" folder that holds one
+folder per prompt, newest first. Each run shows the agent, its state, the
+current tool and elapsed time, and still-updating runs keep the view fresh
+while it is visible. Clicking a run opens its recorded output read-only. Only
+small status files are read, never full transcripts. Branched sessions merge
+their prompts by time, so turn grouping there is approximate. Verified against
+`pi-subagents` 0.90.0. Foreground children run inside the parent session and
+leave no run behind, so they are not listed.
 
 **Pi Extensions** lists installed packages grouped by scope. Right-click a
 package to update or uninstall it; the extension runs `pi update` and

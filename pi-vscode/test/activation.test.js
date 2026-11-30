@@ -116,6 +116,7 @@ function createFakeVscode(state) {
 				return watcher;
 			},
 			onDidChangeWorkspaceFolders: () => ({ dispose: () => {} }),
+			registerTextDocumentContentProvider: () => ({ dispose: () => {} }),
 			onDidChangeConfiguration: () => ({ dispose: () => {} }),
 		},
 		window: {
@@ -351,7 +352,8 @@ test("activate registers the views and commands from the manifest", async (t) =>
 			"pi.session.delete",
 			"pi.session.new",
 			"pi.session.open",
-			"pi.session.rename",
+				"pi.session.rename",
+			"pi.subagents.open",
 			"pi.updates.refresh",
 		],
 	);

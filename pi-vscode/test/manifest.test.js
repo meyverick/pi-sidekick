@@ -21,11 +21,12 @@ test("every contributed command is also listed for a view", () => {
 		"pi.session.new",
 		"pi.session.open",
 		"pi.session.rename",
+		"pi.subagents.open",
 		"pi.updates.refresh",
 	]);
 });
 
-test("the activity bar exposes both views", () => {
+test("the activity bar exposes the Sessions view", () => {
 	assert.equal(manifest.contributes.viewsContainers.activitybar[0].id, "pi-container");
 	assert.deepEqual(
 		manifest.contributes.views["pi-container"].map((view) => view.id),

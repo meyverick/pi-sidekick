@@ -35,6 +35,7 @@ export interface TrackedTerminal {
 
 export class SessionTerminalManager implements vscode.Disposable {
 	private readonly terminals = new Map<vscode.Terminal, TrackedTerminal>();
+	private readonly pendingOpens = new Map<string, Promise<void>>();
 	private readonly closeListener: vscode.Disposable;
 
 	constructor(
@@ -102,6 +103,51 @@ export class SessionTerminalManager implements vscode.Disposable {
 		});
 		this.terminals.set(terminal, { terminalId, sessionFile: input.sessionFile });
 		terminal.show(false);
+	}
+
+	/**
+	 * Reveals and focuses the first terminal running that session file.
+	 * Insertion order wins, so the oldest tab is focused when duplicates exist.
+	 * Returns true when a terminal was focused.
+	 */
+	focusSession(sessionFile: string): boolean {
+		for (const [terminal, tracked] of this.terminals) {
+			if (terminal.exitStatus !== undefined) continue;
+			if (this.runningSession(tracked) !== sessionFile) continue;
+			try {
+				terminal.show(false);
+			} catch {
+				// The terminal is gone; the session is still on disk.
+			}
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Focuses the terminal running that session, opening one only when none
+	 * does. Two quick activations share one in-flight open, so exactly one
+	 * terminal is created. Inputs without a session file always open.
+	 */
+	async openOrFocus(input: OpenSessionInput): Promise<void> {
+		if (!input.sessionFile) {
+			await this.open(input);
+			return;
+		}
+		if (this.focusSession(input.sessionFile)) return;
+		const inFlight = this.pendingOpens.get(input.sessionFile);
+		if (inFlight) {
+			await inFlight;
+			if (!this.focusSession(input.sessionFile)) await this.openOrFocus(input);
+			return;
+		}
+		const task = this.open(input);
+		this.pendingOpens.set(input.sessionFile, task);
+		try {
+			await task;
+		} finally {
+			this.pendingOpens.delete(input.sessionFile);
+		}
 	}
 
 	/** True when this window still runs that exact session file. */

@@ -5,7 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-11-30
+
+### Added
+
+- Sessions with background child runs expand to show them under the parent
+  session, with the current turn's runs listed directly and earlier turns
+  grouped in an "Earlier turns" folder, newest first; clicking a run opens
+  its recorded output read-only. Verified against pi-subagents 0.90.0;
+  foreground children leave no run behind and are not listed.
+
+### Changed
+
+- Activating a session row focuses its open terminal tab instead of opening
+a duplicate; a new terminal opens only when that session is not already
+running in this window. Two quick activations share one open.
+
+### Fixed
+
+- Open a run's recorded output when its row is clicked, not only from its
+  context menu; the click sends the plain run and was previously ignored.
 
 ## 0.1.1 - 2026-10-28
 

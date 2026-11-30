@@ -2,7 +2,7 @@
   "name": "pi-vscode",
   "displayName": "Pi",
   "description": "Session and extension sidebar for the pi coding agent",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "publisher": "meyverick",
   "license": "MIT",
   "categories": [
@@ -90,6 +90,10 @@
         "command": "pi.config.refresh",
         "title": "Refresh Pi Config",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "pi.subagents.open",
+        "title": "Open Run Output"
       }
     ],
     "menus": {
@@ -140,6 +144,11 @@
           "command": "pi.session.delete",
           "when": "view == pi.sessionsView && viewItem == piSessionItem",
           "group": "2_destructive"
+        },
+        {
+          "command": "pi.subagents.open",
+          "when": "view == pi.sessionsView && viewItem == piSubagentRun",
+          "group": "0_action"
         },
         {
           "command": "pi.extension.update",
