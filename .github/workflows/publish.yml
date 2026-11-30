@@ -1,0 +1,45 @@
+---
+name: Publish to VS Code Marketplace
+
+# Publishes the pi-vscode extension when a GitHub Release is published
+# (e.g. tag v0.2.0), or manually from the Actions tab.
+#
+# Required repository secret (picode repo -> Settings -> Secrets and
+# variables -> Actions -> New repository secret):
+#   VSCE_PAT = a Visual Studio Marketplace personal access token with
+#   the "Marketplace > Manage" (publish) scope for publisher "meyverick".
+# See https://marketplace.visualstudio.com/manage/publishers/
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: pi-vscode
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: pi-vscode/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Package gate (typecheck, tests, build, manifest, smoke)
+        run: ./scripts/check.sh
+
+      - name: Publish
+        run: npx -y @vscode/vsce publish -p "${{ secrets.VSCE_PAT }}"
