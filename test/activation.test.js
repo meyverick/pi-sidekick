@@ -8,10 +8,27 @@ const { join } = require("node:path");
 const { readSessionSummary } = require("../dist/pi/sessions.js");
 
 /**
+ * A real executable stub shared by every test that needs one. Tests declare
+ * `executablePath: "/fake/pi"` to say "any working pi"; resolving that
+ * marker here (instead of in each test) keeps the suite independent of
+ * whether pi happens to be installed on the machine running the tests.
+ * One tiny shell script per test process is left for the OS to clean.
+ */
+let sharedStubBinary;
+function stubExecutable() {
+	if (!sharedStubBinary) {
+		sharedStubBinary = join(mkdtempSync(join(tmpdir(), "pi-fake-bin-")), "pi");
+		writeFileSync(sharedStubBinary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+	}
+	return sharedStubBinary;
+}
+
+/**
  * Minimal stand-in for the VS Code API. It covers exactly what activate() and
  * the tree providers touch, so wiring mistakes fail here instead of at runtime.
  */
 function createFakeVscode(state) {
+	if (state.executablePath === "/fake/pi") state.executablePath = stubExecutable();
 	state.watchers ??= [];
 	state.inputBoxes ??= [];
 	state.messages ??= [];
