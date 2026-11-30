@@ -1,3 +1,5 @@
+> *Architected and directed by Human Intelligence, **implemented by AI**.*
+
 # Pi for VS Code
 
 A thin sidebar for the [pi](https://pi.dev) coding agent. It lists the pi

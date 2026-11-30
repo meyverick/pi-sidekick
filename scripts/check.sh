@@ -1,70 +1,71 @@
 #!/usr/bin/env bash
-# Codebase Submodule Pre-Push Gate
+# Tier 2 Multi-Package Gate (Codebase Submodule root)
 # Usage: scripts/check.sh [--quick]
+# Delegates to each package's scripts/check.sh, then runs submodule-level
+# structural checks. The clean-clone sandbox lives here because `git clone`
+# only works at the submodule root, not inside a package dir.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 QUICK="${1:-}"
 
-# Slot 1: Type checking
-echo "== 1/6 typecheck =="
-npx tsc -p . --noEmit
-echo "  typecheck: OK"
-
-# Slot 2: Unit tests (compiled output, no test framework dependency)
-echo "== 2/6 unit tests =="
-npm run compile >/dev/null
-node --test test/
-echo "  tests: OK"
-
-# Slot 3: Build
-echo "== 3/6 build =="
-npx tsc -p .
-test -f dist/extension.js
-echo "  build: OK"
-
-# Slot 4: Compile-time asset tracking
-echo "== 4/6 compile-time inputs are tracked =="
-untracked_leaks="$(git ls-files --others --exclude-standard | grep -iE '(^|/)(\.env|\.env\..*|.*\.pem|.*\.key|.*\.p12|id_rsa.*)$' || true)"
-if [ -n "$untracked_leaks" ]; then
-  echo "$untracked_leaks" | sed 's/^/  X sensitive untracked: /'
-  echo "FAIL: sensitive untracked files found"
+echo "== packages =="
+count=0
+for dir in */; do
+  pkg="${dir%/}"
+  if [ -x "$pkg/scripts/check.sh" ]; then
+    echo "-- package: $pkg --"
+    (cd "$pkg" && ./scripts/check.sh "$QUICK")
+    count=$((count + 1))
+  fi
+done
+[ "$count" -gt 0 ] || {
+  echo "FAIL: no packages with scripts/check.sh under modules/"
   exit 1
-fi
-echo "  asset tracking: OK"
+}
+echo "  packages checked: $count"
 
-# --- Fast Loop Exit Boundary ---
+echo "== submodule structure =="
+for dir in */; do
+  pkg="${dir%/}"
+  if [ -f "$pkg/package.json" ]; then
+    [ -f "$pkg/README.md" ] || {
+      echo "FAIL: $pkg/ has package.json but no README.md"
+      exit 1
+    }
+  fi
+done
+echo "  structure: OK"
+
 if [ "$QUICK" = "--quick" ]; then
-  echo "fast checks passed; clean-clone and smoke tests skipped (--quick)"
+  echo "fast checks passed; clean-clone sandbox skipped (--quick)"
   exit 0
 fi
 
-# Slot 5: Hermetic clean-clone sandbox
-echo "== 5/6 clean-clone sandbox =="
+echo "== clean-clone sandbox =="
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 git clone -q . "$tmp/clone"
 (
   cd "$tmp/clone"
-  [ -f "README.md" ] || {
-    echo "FAIL: README.md missing in clean clone"
+  [ -f "scripts/check.sh" ] || {
+    echo "FAIL: Tier 2 gate missing in clean clone"
     exit 1
   }
-  [ -f "package.json" ] || {
-    echo "FAIL: package.json missing in clean clone"
-    exit 1
-  }
-  node -e "require('./package.json').main" >/dev/null || {
-    echo "FAIL: package.json has no main"
-    exit 1
-  }
+  for dir in */; do
+    pkg="${dir%/}"
+    if [ -f "$pkg/package.json" ]; then
+      [ -f "$pkg/README.md" ] || {
+        echo "FAIL: $pkg/README.md missing in clean clone"
+        exit 1
+      }
+      node -e "require('./$pkg/package.json').main" >/dev/null || {
+        echo "FAIL: $pkg/package.json has no main"
+        exit 1
+      }
+    fi
+  done
 )
-echo "clean clone builds and tests: OK"
+echo "  clean clone: OK"
 
-# Slot 6: Smoke / runtime test
-echo "== 6/6 smoke / runtime test =="
-node --check dist/extension.js
-test -f dist/pi/sessions.js
-echo "smoke test: OK"
-
-echo "lane: OK"
+echo "tier 2 gate: OK"
