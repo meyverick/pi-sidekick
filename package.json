@@ -5,6 +5,10 @@
   "version": "0.2.0",
   "publisher": "meyverick",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/meyverick/pi-vscode.git"
+  },
   "categories": [
     "AI",
     "Programming Languages"
