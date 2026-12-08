@@ -59,9 +59,16 @@ node --check dist/extension.js
 test -f dist/pi/sessions.js
 echo "smoke test: OK"
 
-# Slot 7: Clean-clone sandbox (this root is the package, so `git clone .`
-# works here directly)
+# Slot 7: Clean-clone sandbox. Standalone (this package is the repo root),
+# `git clone .` verifies the committed state. Embedded as a monorepo
+# package, the parent repo owns the clean-clone contract (Tier 2 slot 5),
+# so cloning `.` here would clone the parent, not this package.
 echo "== 7/7 clean-clone sandbox =="
+if [ "$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)" != "$(pwd -P)" ]; then
+  echo "  embedded package: clean-clone covered by parent repo gate; skipped"
+  echo "lane: OK"
+  exit 0
+fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 git clone -q . "$tmp/clone"
