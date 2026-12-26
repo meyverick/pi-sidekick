@@ -134,13 +134,20 @@ function createFakeVscode(state) {
 			},
 			onDidChangeWorkspaceFolders: () => ({ dispose: () => {} }),
 			registerTextDocumentContentProvider: () => ({ dispose: () => {} }),
-			onDidChangeConfiguration: () => ({ dispose: () => {} }),
+			onDidChangeConfiguration: (handler) => {
+				state.configListeners ??= [];
+				state.configListeners.push(handler);
+				return { dispose: () => {} };
+			},
 		},
 		window: {
 			createTreeView: (id, options) => {
-				const view = { id, options, visibility: [] };
+				const view = { id, options, visibility: [], visible: Boolean(state.initialVisible?.[id]) };
 				state.views.push(view);
 				return {
+					get visible() {
+						return view.visible;
+					},
 					onDidChangeVisibility: (handler) => {
 						view.visibility.push(handler);
 						return { dispose: () => {} };
@@ -220,7 +227,7 @@ function loadExtensionWith(fake) {
 	};
 	try {
 		for (const key of Object.keys(require.cache)) {
-			if (key.includes("/dist/")) delete require.cache[key];
+			if (/[\\/]dist[\\/]/.test(key)) delete require.cache[key];
 		}
 		return require("../dist/extension.js");
 	} finally {
@@ -251,11 +258,13 @@ async function waitFor(predicate, timeoutMs = 2000) {
 	}
 }
 
-function stubUpdates(pi, packageLookup = () => undefined) {
+function stubUpdates(pi, packageLookup = () => undefined, runtime = undefined) {
 	const stub = {
 		listeners: [],
 		invalidated: 0,
+		invalidateOptions: [],
 		checked: 0,
+		runtime,
 		onDidChange: (listener) => {
 			stub.listeners.push(listener);
 			return { dispose: () => {} };
@@ -265,8 +274,9 @@ function stubUpdates(pi, packageLookup = () => undefined) {
 		ensureChecked: () => {
 			stub.checked += 1;
 		},
-		invalidate: () => {
+		invalidate: (options) => {
 			stub.invalidated += 1;
+			stub.invalidateOptions.push(options);
 		},
 		dispose: () => {},
 	};
@@ -369,8 +379,10 @@ test("activate registers the views and commands from the manifest", async (t) =>
 			"pi.session.delete",
 			"pi.session.new",
 			"pi.session.newLead",
+			"pi.session.newRelay",
 			"pi.session.open",
 			"pi.session.openLead",
+			"pi.session.openRelay",
 			"pi.session.rename",
 			"pi.session.view",
 			"pi.subagents.open",
@@ -992,9 +1004,103 @@ test("activation waits for a Pi view before checking for updates", async (t) => 
 
 	show("pi.sessionsView");
 	assert.equal(updates.checked, 1);
-	show("pi.sessionsView");
 	show("pi.extensionsView");
-	assert.equal(updates.checked, 1, "the check must start only once");
+	assert.equal(updates.checked, 2, "visibility delegates TTL/freshness checks to UpdateService.ensureChecked");
+});
+
+test("activation triggers an immediate update check when a Pi view is already visible", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	setup(t, { workspacePath });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+		initialVisible: { "pi.sessionsView": true },
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	const updates = activateFake(extension);
+
+	assert.equal(updates.checked, 1, "already-visible sidebar triggers update check on startup");
+});
+
+test("piBolt.packages overlay drives Extensions view, pi.teamInstalled, and pi.relayInstalled under pi-bolt", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { agent, agentSettings } = setup(t, { workspacePath });
+	writeFileSync(
+		agentSettings,
+		JSON.stringify({
+			packages: ["npm:pi-mcp-adapter@1.2.3", "npm:@meyverick/pi-team@0.6.1"],
+			piBolt: {
+				packages: ["-npm:@meyverick/pi-team", "npm:@meyverick/pi-bolt-relay@0.1.0"],
+			},
+		}),
+	);
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: "/fake/pi",
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	const updates = activateFake(extension, stubUpdates(undefined, () => undefined, "pi-bolt"));
+
+	const contextValues = (name) =>
+		state.executed.filter((entry) => entry.id === "setContext" && entry.args[0] === name).map((entry) => entry.args[1]);
+	await waitFor(() => contextValues("pi.relayInstalled").length >= 1);
+	assert.equal(contextValues("pi.teamInstalled").at(-1), false, "overlay excluded pi-team");
+	assert.equal(contextValues("pi.relayInstalled").at(-1), true, "overlay added pi-bolt-relay");
+
+	const extensionsProvider = state.views[1].options.treeDataProvider;
+	const groups = await extensionsProvider.getChildren();
+	const globalItems = await extensionsProvider.getChildren(groups[1]);
+	assert.deepEqual(
+		globalItems.map((item) => item.label),
+		["npm:pi-mcp-adapter@1.2.3", "npm:@meyverick/pi-bolt-relay@0.1.0"],
+	);
+
+	// Changing global settings.json invalidates updates with resetState: true.
+	const globalWatcher = state.watchers.find(
+		(candidate) => candidate.glob?.pattern === "settings.json" && candidate.glob.base.fsPath === agent,
+	);
+	assert.ok(globalWatcher);
+	globalWatcher.fireChange();
+	assert.deepEqual(updates.invalidateOptions.at(-1), { resetState: true });
+
+	// Changing pi.executablePath also resets updates.
+	for (const listener of state.configListeners ?? []) {
+		listener({ affectsConfiguration: (section) => section === "pi.executablePath" });
+	}
+	assert.equal(updates.invalidateOptions.length, 2);
+	assert.deepEqual(updates.invalidateOptions.at(-1), { resetState: true });
+});
+
+test("relay commands open new and existing sessions with --relay", async (t) => {
+	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
+	const { root } = setup(t, { workspacePath });
+
+	const fakeBinary = join(root, "pi-bolt");
+	writeFileSync(fakeBinary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+	const state = {
+		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
+		executablePath: fakeBinary,
+	};
+	const fake = createFakeVscode(state);
+	const extension = loadExtensionWith(fake);
+	activateFake(extension, stubUpdates(undefined, () => undefined, "pi-bolt"));
+
+	await state.commands.get("pi.session.newRelay")();
+	assert.equal(state.terminals.length, 1);
+	assert.equal(state.terminals[0].shellArgs[0], "--relay");
+
+	await state.commands.get("pi.session.openRelay")({
+		filePath: "/tmp/relay-session.jsonl",
+		label: "relay-s",
+		cwd: workspacePath,
+	});
+	assert.equal(state.terminals.length, 2);
+	assert.deepEqual(state.terminals[1].shellArgs.slice(0, 3), ["--session", "/tmp/relay-session.jsonl", "--relay"]);
 });
 
 test("the extensions view reads the inventory once per refresh", async (t) => {	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));

@@ -96,6 +96,7 @@ export interface PackageActionDeps {
 	provider: ExtensionsTreeProvider;
 	updates: UpdateStatus;
 	configuredPath: () => string;
+	settingsExecutable?: () => Promise<string | undefined>;
 	/** pi resolves project-scoped packages relative to its working directory. */
 	workspaceRoot: () => string | undefined;
 }
@@ -108,7 +109,8 @@ async function withExecutable(deps: PackageActionDeps, scope: PiScope, run: (exe
 
 	let executable: string;
 	try {
-		executable = await deps.resolver.resolve(deps.configuredPath());
+		const settingsExec = await deps.settingsExecutable?.();
+		executable = await deps.resolver.resolve(deps.configuredPath(), settingsExec);
 	} catch (error) {
 		void vscode.window.showErrorMessage(messageOf(error));
 		return;
@@ -121,7 +123,7 @@ export function installPackage(group: ScopeGroupItem, deps: PackageActionDeps): 
 	return (async () => {
 		const input = await vscode.window.showInputBox({
 			title: `Install into ${scope} scope`,
-			prompt: "Package name, npm:<name>, git URL, local path, or a full pi install command",
+			prompt: "Package name, npm:<name>, git URL, local path, or a full pi / pi-bolt install command",
 			placeHolder: "pi-token-speed",
 		});
 		const source = normalizeInstallSource(input ?? "");

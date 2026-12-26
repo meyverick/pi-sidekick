@@ -7,12 +7,17 @@ const { join } = require("node:path");
 
 const {
 	compareVersions,
+	createPiBoltReleaseFetcher,
 	createRegistryFetcher,
 	findUpdates,
+	findUpdatesWithStatus,
+	inferRuntimeFromExecutable,
 	installedManifestPath,
 	mementoValidators,
 	npmNameOf,
 	parseInstalledVersion,
+	parsePiBoltReleaseUrl,
+	parseRuntimeVersion,
 	parseVersionOutput,
 	readInstalledVersion,
 	registryPackageUrl,
@@ -262,7 +267,7 @@ test("reports only packages with a newer version", async () => {
 	const updates = await findUpdates(entries, {
 		agentDir: "/agent",
 		fetchLatest: async (name) => latest.get(name),
-		readVersion: async (path) => installed.get(path.split("/node_modules/")[1]?.split("/")[0] ?? ""),
+		readVersion: async (path) => installed.get(path.split(/[/\\]node_modules[/\\]/)[1]?.split(/[/\\]/)[0] ?? ""),
 	});
 
 	assert.deepEqual([...updates.keys()], ["global:npm:older"]);
@@ -431,4 +436,166 @@ test("the registry request asks for abbreviated metadata and releases rejected b
 	assert.equal(seen.url, "https://registry.npmjs.org/@scope%2Ftool/latest");
 	assert.equal(seen.accept, "application/vnd.npm.install-v1+json");
 	assert.equal(cancelled, true);
+});
+
+test("parses Pi-Bolt and stock Pi version banners and infers runtime from executable", () => {
+	assert.deepEqual(parseRuntimeVersion("Pi-Bolt 1.6.0, Pi 1.10.0, darwin-arm64, JIT off\n"), {
+		runtime: "pi-bolt",
+		version: "1.6.0",
+		piVersion: "1.10.0",
+	});
+	assert.deepEqual(parseRuntimeVersion("Pi-Bolt 1.7.2, Pi 1.11.0, win32-x64, JIT off"), {
+		runtime: "pi-bolt",
+		version: "1.7.2",
+		piVersion: "1.11.0",
+	});
+	assert.deepEqual(parseRuntimeVersion("1.10.0\n"), { runtime: "pi", version: "1.10.0" });
+	assert.equal(parseRuntimeVersion("not a version"), undefined);
+
+	assert.equal(inferRuntimeFromExecutable("/usr/local/bin/pi-bolt"), "pi-bolt");
+	assert.equal(inferRuntimeFromExecutable("C:\\Users\\dev\\.pi-bolt\\pi-bolt.exe"), "pi-bolt");
+	assert.equal(inferRuntimeFromExecutable("/opt/pi-bin"), "pi-bolt");
+	assert.equal(inferRuntimeFromExecutable("/usr/local/bin/pi"), "pi");
+	assert.equal(inferRuntimeFromExecutable("C:\\Tools\\pi.cmd"), "pi");
+});
+
+test("parses Pi-Bolt GitHub release redirects and falls back to npm on error", async () => {
+	assert.equal(
+		parsePiBoltReleaseUrl("https://github.com/opensec-git/Pi-Bolt/releases/tag/pi-bolt-v1.7.2"),
+		"1.7.2",
+	);
+	assert.equal(parsePiBoltReleaseUrl("https://github.com/opensec-git/Pi-Bolt/releases/tag/bolt-v1.6.0-beta.1"), "1.6.0-beta.1");
+	assert.equal(parsePiBoltReleaseUrl("https://github.com/opensec-git/Pi-Bolt/releases/latest"), undefined);
+
+	let fallbackCalls = 0;
+	const fromRedirect = createPiBoltReleaseFetcher(
+		async (_url, init) => {
+			assert.equal(init.redirect, "manual");
+			return {
+				ok: false,
+				status: 302,
+				headers: {
+					get: (name) =>
+						name.toLowerCase() === "location"
+							? "https://github.com/opensec-git/Pi-Bolt/releases/tag/pi-bolt-v1.7.2"
+							: null,
+				},
+				json: async () => ({}),
+			};
+		},
+		async () => {
+			fallbackCalls += 1;
+			return "1.6.0";
+		},
+	);
+	assert.equal(await fromRedirect(), "1.7.2");
+	assert.equal(fallbackCalls, 0);
+
+	const fromFallback = createPiBoltReleaseFetcher(
+		async () => {
+			throw new Error("github blocked");
+		},
+		async (pkg) => {
+			assert.equal(pkg, "pi-bolt");
+			return "1.7.0";
+		},
+	);
+	assert.equal(await fromFallback(), "1.7.0");
+});
+
+test("findUpdatesWithStatus distinguishes confirmed checks from transient failures", async () => {
+	const entries = [
+		{ source: "npm:ok-old", scope: "global", kind: "package" },
+		{ source: "npm:ok-cur", scope: "global", kind: "package" },
+		{ source: "npm:flaky", scope: "global", kind: "package" },
+	];
+	const result = await findUpdatesWithStatus(entries, {
+		agentDir: "/agent",
+		readVersion: async () => "1.0.0",
+		fetchLatest: async (name) => (name === "ok-old" ? "2.0.0" : name === "ok-cur" ? "1.0.0" : undefined),
+	});
+	assert.deepEqual([...result.updates.keys()], ["global:npm:ok-old"]);
+	assert.deepEqual([...result.checkedKeys].sort(), ["global:npm:ok-cur", "global:npm:ok-old"]);
+	assert.deepEqual([...result.failedKeys], ["global:npm:flaky"]);
+});
+
+test("UpdateService dispatches Pi-Bolt updates, honors TTL/cooldown, and preserves badges across transient errors", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-agent-bolt-"));
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = root;
+	t.after(() => {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		rmSync(root, { recursive: true, force: true });
+	});
+
+	writeFileSync(
+		join(root, "settings.json"),
+		JSON.stringify({ piBolt: { packages: ["npm:@meyverick/pi-bolt-relay@0.1.0"] } }),
+	);
+
+	const UpdateService = loadUpdateService();
+	let clock = 10_000;
+	let boltLatest = "1.7.2";
+	let npmLatest = "1.11.0";
+	let versionOut = "Pi-Bolt 1.6.0, Pi 1.10.0, win32-x64, JIT off";
+	let checks = 0;
+	let changes = 0;
+
+	const service = new UpdateService({
+		resolver: { resolve: async () => "/fake/pi-bolt", invalidate: () => {} },
+		configuredPath: () => "",
+		now: () => clock,
+		ttlMs: 30 * 60 * 1000,
+		retryCooldownMs: 60 * 1000,
+		readPiVersion: async () => {
+			checks += 1;
+			return versionOut;
+		},
+		fetchLatestPiBolt: async () => boltLatest,
+		fetchLatest: async () => npmLatest,
+	});
+	service.onDidChange(() => {
+		changes += 1;
+	});
+
+	// 1. Detects Pi-Bolt update (1.6.0 -> 1.7.2) and sets runtime to pi-bolt.
+	service.ensureChecked();
+	await waitFor(() => changes === 1);
+	assert.equal(service.runtime, "pi-bolt");
+	assert.deepEqual(service.pi, { installed: "1.6.0", latest: "1.7.2" });
+
+	// 2. Fresh within TTL: ensureChecked() is a no-op.
+	service.ensureChecked();
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(checks, 1);
+
+	// 3. After TTL, a transient CLI failure preserves the confirmed badge and sets retry cooldown.
+	clock += 31 * 60 * 1000;
+	boltLatest = undefined;
+	service.ensureChecked();
+	await waitFor(() => changes === 2);
+	assert.deepEqual(service.pi, { installed: "1.6.0", latest: "1.7.2" }, "transient failure must preserve badge");
+
+	// Within retry cooldown, ensureChecked() does not hammer the network.
+	clock += 30 * 1000;
+	service.ensureChecked();
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(checks, 2);
+
+	// After retry cooldown, retries automatically and clears badge when up to date (even though stock Pi npm is 1.11.0).
+	clock += 35 * 1000;
+	versionOut = "Pi-Bolt 1.7.2, Pi 1.10.0, win32-x64, JIT off";
+	boltLatest = "1.7.2";
+	npmLatest = "1.11.0";
+	service.ensureChecked();
+	await waitFor(() => changes === 3);
+	assert.equal(service.pi, undefined, "up-to-date Pi-Bolt must not be compared against stock Pi version");
+
+	// 4. invalidate({ resetState: true }) resets runtime/pi and re-checks immediately.
+	versionOut = "1.9.0";
+	service.invalidate({ resetState: true });
+	await waitFor(() => service.runtime === "pi");
+	assert.deepEqual(service.pi, { installed: "1.9.0", latest: "1.11.0" });
+	service.dispose();
 });

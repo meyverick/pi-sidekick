@@ -151,7 +151,7 @@ function loadExtensionWith(fake) {
 	};
 	try {
 		for (const key of Object.keys(require.cache)) {
-			if (key.includes("/dist/")) delete require.cache[key];
+			if (/[\\/]dist[\\/]/.test(key)) delete require.cache[key];
 		}
 		return require("../dist/extension.js");
 	} finally {

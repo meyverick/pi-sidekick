@@ -20,8 +20,10 @@ test("every contributed command is also listed for a view", () => {
 		"pi.session.delete",
 		"pi.session.new",
 		"pi.session.newLead",
+		"pi.session.newRelay",
 		"pi.session.open",
 		"pi.session.openLead",
+		"pi.session.openRelay",
 		"pi.session.rename",
 		"pi.session.view",
 		"pi.subagents.open",
@@ -70,27 +72,46 @@ test("the delete action is offered on session rows", () => {
 	assert.match(entry.group, /destructive/);
 });
 
-test("the lead title action sits between + and the update actions", () => {
+test("the lead and relay title actions sit between + and the update actions", () => {
 	const titles = manifest.contributes.menus["view/title"].filter((item) => item.when.startsWith("view == pi.sessionsView"));
 	const byCommand = new Map(titles.map((item) => [item.command, item]));
 	assert.equal(byCommand.get("pi.session.new").group, "navigation@1");
 	assert.equal(byCommand.get("pi.session.newLead").group, "navigation@2");
 	assert.match(byCommand.get("pi.session.newLead").when, /pi\.teamInstalled/);
-	assert.equal(byCommand.get("pi.self.update").group, "navigation@3");
-	assert.equal(byCommand.get("pi.updates.refresh").group, "navigation@4");
+	assert.equal(byCommand.get("pi.session.newRelay").group, "navigation@3");
+	assert.match(byCommand.get("pi.session.newRelay").when, /pi\.relayInstalled/);
+	assert.equal(byCommand.get("pi.self.update").group, "navigation@4");
+	assert.equal(byCommand.get("pi.updates.refresh").group, "navigation@5");
 
-	const command = manifest.contributes.commands.find((item) => item.command === "pi.session.newLead");
-	assert.equal(command.icon, "$(organization)");
+	const leadCommand = manifest.contributes.commands.find((item) => item.command === "pi.session.newLead");
+	assert.equal(leadCommand.icon, "$(organization)");
+	const relayCommand = manifest.contributes.commands.find((item) => item.command === "pi.session.newRelay");
+	assert.equal(relayCommand.icon, "$(broadcast)");
 });
 
-test("the lead context action follows the viewer and is gated on pi-team", () => {
+test("the lead and relay context actions follow the viewer and are gated on package availability", () => {
 	const entries = manifest.contributes.menus["view/item/context"].filter(
 		(item) => item.when.includes("viewItem == piSessionItem"),
 	);
 	const viewer = entries.findIndex((item) => item.command === "pi.session.view");
 	const lead = entries.findIndex((item) => item.command === "pi.session.openLead");
+	const relay = entries.findIndex((item) => item.command === "pi.session.openRelay");
 	assert.ok(lead !== -1, "Start as Lead needs a context-menu entry");
-	assert.equal(lead, viewer + 1, "it follows the viewer entry");
+	assert.ok(relay !== -1, "Start as Relay needs a context-menu entry");
+	assert.equal(lead, viewer + 1, "Start as Lead follows the viewer entry");
+	assert.equal(relay, lead + 1, "Start as Relay follows Start as Lead");
 	assert.equal(entries[lead].group, "0_action");
 	assert.match(entries[lead].when, /pi\.teamInstalled/);
+	assert.equal(entries[relay].group, "0_action");
+	assert.match(entries[relay].when, /pi\.relayInstalled/);
+});
+
+test(".vscodeignore excludes workflow and lock files while keeping the bridge", () => {
+	const { readFileSync } = require("node:fs");
+	const { join } = require("node:path");
+	const lines = readFileSync(join(__dirname, "..", ".vscodeignore"), "utf8")
+		.split(/\r?\n/)
+		.map((line) => line.trim());
+	assert.ok(lines.includes(".github/**"));
+	assert.ok(lines.includes("package-lock.json"));
 });

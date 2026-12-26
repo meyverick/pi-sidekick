@@ -1,12 +1,11 @@
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import type { PiPackageEntry, PiScope } from "./settings";
+import { basename, join } from "node:path";
+import type { PiPackageEntry, PiRuntime, PiScope } from "./settings";
 
 /**
- * Update detection. pi records no update state of its own, so the extension
- * compares the installed version with the registry's `latest` tag. Everything
- * here is pure or takes its I/O as a parameter, so the network and the disk stay
- * at the edges.
+ * Update detection. Neither pi nor pi-bolt records update state on disk, so the
+ * extension compares installed versions with upstream releases. Everything here
+ * is pure or takes its I/O as a parameter, so network and disk stay at the edges.
  */
 
 export interface UpdateInfo {
@@ -14,9 +13,20 @@ export interface UpdateInfo {
 	latest: string;
 }
 
+export interface RuntimeVersionInfo {
+	runtime: PiRuntime;
+	version: string;
+	piVersion?: string;
+}
+
 export type FetchLatest = (packageName: string) => Promise<string | undefined>;
 
+export const PI_BOLT_RELEASES_LATEST_URL = "https://github.com/opensec-git/Pi-Bolt/releases/latest";
+
 const SEMVER = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+const PI_BOLT_BANNER =
+	/Pi-Bolt\s+(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:,\s*Pi\s+(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?))?/i;
+const PI_BOLT_RELEASE_TAG = /\/releases\/tag\/(?:pi-)?bolt-v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:[?#].*)?$/i;
 
 function parse(version: string): { parts: number[]; prerelease: string | undefined } | undefined {
 	const match = SEMVER.exec(version.trim());
@@ -133,9 +143,9 @@ export interface ValidatorMemento {
 	update(key: string, value: Record<string, RegistryValidator>): void;
 }
 
-type FetchLike = (
+export type FetchLike = (
 	url: string,
-	init?: { signal?: AbortSignal; headers?: Record<string, string> },
+	init?: { signal?: AbortSignal; headers?: Record<string, string>; redirect?: "follow" | "error" | "manual" },
 ) => Promise<{
 	ok: boolean;
 	status?: number;
@@ -153,7 +163,7 @@ type FetchLike = (
 export function createRegistryFetcher(
 	fetchImpl: FetchLike,
 	validators?: ValidatorStore,
-	timeoutMs = 5000,
+	timeoutMs = 10_000,
 ): FetchLatest {
 	return async (packageName) => {
 		const known = validators?.get(packageName);
@@ -185,6 +195,40 @@ export function createRegistryFetcher(
 	};
 }
 
+/** Extracts a Pi-Bolt release version from a GitHub `/releases/tag/(pi-)?bolt-vX.Y.Z` URL. */
+export function parsePiBoltReleaseUrl(url: string | null | undefined): string | undefined {
+	if (!url) return undefined;
+	const match = PI_BOLT_RELEASE_TAG.exec(url.trim());
+	return match?.[1];
+}
+
+/**
+ * Resolves Pi-Bolt's latest version without consuming GitHub API rate limits:
+ * inspects the `location` header of `/releases/latest` (manual redirect), then
+ * falls back to the `pi-bolt` npm package if GitHub is unreachable or blocked.
+ */
+export function createPiBoltReleaseFetcher(
+	fetchImpl: FetchLike,
+	fallbackNpmFetch: FetchLatest,
+	timeoutMs = 10_000,
+): () => Promise<string | undefined> {
+	return async () => {
+		try {
+			const response = await fetchImpl(PI_BOLT_RELEASES_LATEST_URL, {
+				redirect: "manual",
+				signal: AbortSignal.timeout(timeoutMs),
+			});
+			await response.body?.cancel?.();
+			const location = response.headers?.get("location");
+			const parsed = parsePiBoltReleaseUrl(location);
+			if (parsed) return parsed;
+		} catch {
+			// Fall back to npm below.
+		}
+		return fallbackNpmFetch("pi-bolt");
+	};
+}
+
 const VALIDATORS_KEY = "pi.registryValidators";
 
 /** Persists registry validators in the extension's global storage, across windows. */
@@ -205,6 +249,28 @@ export function parseVersionOutput(output: string): string | undefined {
 	return match?.[0];
 }
 
+/** Identifies runtime (`pi-bolt` vs `pi`) and version from `--version` output. */
+export function parseRuntimeVersion(output: string): RuntimeVersionInfo | undefined {
+	const bolt = PI_BOLT_BANNER.exec(output);
+	if (bolt) {
+		return {
+			runtime: "pi-bolt",
+			version: bolt[1],
+			...(bolt[2] ? { piVersion: bolt[2] } : {}),
+		};
+	}
+	const version = parseVersionOutput(output);
+	return version ? { runtime: "pi", version } : undefined;
+}
+
+/** Fast non-blocking heuristic from an executable path or command name. */
+export function inferRuntimeFromExecutable(executablePath: string): PiRuntime {
+	const normalized = basename(executablePath.trim().replace(/\\/g, "/"))
+		.replace(/\.(exe|cmd|bat)$/i, "")
+		.toLowerCase();
+	return normalized === "pi-bolt" || normalized === "pi-bin" ? "pi-bolt" : "pi";
+}
+
 const REGISTRY_CONCURRENCY = 6;
 
 /** Runs `task` over `items` with at most `limit` tasks in flight. */
@@ -220,8 +286,17 @@ async function forEachLimited<T>(items: readonly T[], limit: number, task: (item
 	await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 }
 
-/** Only packages with a newer version in the registry are reported. */
-export async function findUpdates(
+export interface PackageUpdatesResult {
+	updates: Map<string, UpdateInfo>;
+	checkedKeys: Set<string>;
+	failedKeys: Set<string>;
+}
+
+/**
+ * Checks installed npm packages against the registry while distinguishing
+ * confirmed results (`checkedKeys`) from transient fetch failures (`failedKeys`).
+ */
+export async function findUpdatesWithStatus(
 	entries: readonly PiPackageEntry[],
 	options: {
 		agentDir: string;
@@ -229,9 +304,11 @@ export async function findUpdates(
 		fetchLatest: FetchLatest;
 		readVersion?: (path: string) => Promise<string | undefined>;
 	},
-): Promise<Map<string, UpdateInfo>> {
+): Promise<PackageUpdatesResult> {
 	const readVersion = options.readVersion ?? readInstalledVersion;
 	const updates = new Map<string, UpdateInfo>();
+	const checkedKeys = new Set<string>();
+	const failedKeys = new Set<string>();
 
 	// A package installed in both scopes is one registry question.
 	const lookups = new Map<string, Promise<string | undefined>>();
@@ -254,17 +331,39 @@ export async function findUpdates(
 	}
 
 	await forEachLimited(candidates, REGISTRY_CONCURRENCY, async ({ entry, name, manifest }) => {
+		const key = updateKey(entry.scope, entry.source);
 		const installed = await readVersion(manifest);
-		if (!installed) return;
+		if (!installed) {
+			checkedKeys.add(key);
+			return;
+		}
 
 		const latest = await fetchOnce(name);
-		if (!latest) return;
-		if (compareVersions(installed, latest) >= 0) return;
-
-		updates.set(updateKey(entry.scope, entry.source), { installed, latest });
+		if (!latest) {
+			failedKeys.add(key);
+			return;
+		}
+		checkedKeys.add(key);
+		if (compareVersions(installed, latest) < 0) {
+			updates.set(key, { installed, latest });
+		}
 	});
 
-	return updates;
+	return { updates, checkedKeys, failedKeys };
+}
+
+/** Only packages with a newer version in the registry are reported. */
+export async function findUpdates(
+	entries: readonly PiPackageEntry[],
+	options: {
+		agentDir: string;
+		cwd?: string;
+		fetchLatest: FetchLatest;
+		readVersion?: (path: string) => Promise<string | undefined>;
+	},
+): Promise<Map<string, UpdateInfo>> {
+	const result = await findUpdatesWithStatus(entries, options);
+	return result.updates;
 }
 
 export function updateKey(scope: PiScope, source: string): string {

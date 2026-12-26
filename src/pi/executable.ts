@@ -1,13 +1,16 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { access } from "node:fs/promises";
 import { constants } from "node:fs";
-import { delimiter, join } from "node:path";
+import { homedir } from "node:os";
+import { posix, win32 } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
 /** Read-only probes must never hold a view open. */
 export const PROBE_TIMEOUT_MS = 5_000;
+/** Version and login-shell probes allow headroom for cold CLI startups. */
+export const VERSION_PROBE_TIMEOUT_MS = 10_000;
 /** Installs and updates talk to npm and can legitimately take minutes. */
 export const MUTATING_TIMEOUT_MS = 600_000;
 const STREAM_LIMIT = 1024 * 1024;
@@ -24,6 +27,8 @@ export interface ExecutableDeps {
 	platform: NodeJS.Platform;
 	exists: (candidate: string) => Promise<boolean>;
 	runShell: (file: string, args: string[]) => Promise<string>;
+	/** Injectable home directory for standard installer path checks and `~` expansion. */
+	homeDir?: string;
 	/** Injectable so a negative-cache window can be tested without waiting. */
 	now?: () => number;
 }
@@ -41,18 +46,23 @@ export function defaultDeps(): ExecutableDeps {
 			}
 		},
 		runShell: async (file, args) => {
-			const stdout = await execFileAsync(file, args, { timeout: PROBE_TIMEOUT_MS });
+			const { stdout } = await execFileAsync(file, args, { timeout: VERSION_PROBE_TIMEOUT_MS });
 			return String(stdout);
 		},
+		homeDir: homedir(),
 		now: () => Date.now(),
 	};
 }
 
+function joinForPlatform(platform: NodeJS.Platform, ...parts: string[]): string {
+	return platform === "win32" ? win32.join(...parts) : posix.join(...parts);
+}
+
 /**
- * Scans a PATH value for an executable, honouring the platform separator.
- * Candidates are probed one at a time in PATH order and the scan stops at the
- * first match, so the earliest directory wins and a hit near the front costs
- * one probe instead of one per entry.
+ * Scans a PATH value for an executable, honouring the target platform's path
+ * separator. Candidates are probed one at a time in PATH order and the scan
+ * stops at the first match, so the earliest directory wins and a hit near the
+ * front costs one probe instead of one per entry.
  */
 export async function findOnPath(
 	name: string,
@@ -61,13 +71,14 @@ export async function findOnPath(
 	platform: NodeJS.Platform = process.platform,
 ): Promise<string | undefined> {
 	if (!pathValue) return undefined;
+	const separator = platform === "win32" ? ";" : ":";
 	const extensions = platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
 
 	const candidates: string[] = [];
-	for (const directory of pathValue.split(delimiter)) {
+	for (const directory of pathValue.split(separator)) {
 		if (!directory) continue;
 		for (const extension of extensions) {
-			candidates.push(join(directory, `${name}${extension}`));
+			candidates.push(joinForPlatform(platform, directory, `${name}${extension}`));
 		}
 	}
 
@@ -77,10 +88,78 @@ export async function findOnPath(
 	return undefined;
 }
 
-function shellProbe(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): { file: string; args: string[] } {
-	if (platform === "win32") return { file: "cmd.exe", args: ["/c", "where", "pi"] };
+function isExplicitPath(value: string): boolean {
+	return (
+		value === "~" ||
+		value.startsWith("~/") ||
+		value.startsWith("~\\") ||
+		value.startsWith("./") ||
+		value.startsWith(".\\") ||
+		value.startsWith("/") ||
+		value.startsWith("\\") ||
+		value.includes("/") ||
+		value.includes("\\") ||
+		/^[A-Za-z]:/.test(value)
+	);
+}
+
+function expandTilde(value: string, home: string, platform: NodeJS.Platform): string {
+	if (value === "~") return home;
+	if (value.startsWith("~/") || value.startsWith("~\\")) {
+		return joinForPlatform(platform, home, value.slice(2));
+	}
+	return value;
+}
+
+/** Standard directories used by the official Pi-Bolt installers outside GUI PATH. */
+export function standardPiBoltCandidates(
+	platform: NodeJS.Platform,
+	env: NodeJS.ProcessEnv,
+	home: string,
+): string[] {
+	const candidates: string[] = [];
+	const installEnv = env.PIBOLT_INSTALL?.trim();
+	if (platform === "win32") {
+		if (installEnv) {
+			candidates.push(joinForPlatform(platform, installEnv, "pi-bolt.exe"));
+			candidates.push(joinForPlatform(platform, installEnv, "pi-bolt-win32-x64", "pi-bolt.exe"));
+		}
+		if (home) {
+			candidates.push(joinForPlatform(platform, home, ".pi-bolt", "pi-bolt-win32-x64", "pi-bolt.exe"));
+			candidates.push(joinForPlatform(platform, home, ".pi-bolt", "pi-bolt-win32-x64-jit", "pi-bolt.exe"));
+			candidates.push(joinForPlatform(platform, home, ".pi-bolt", "pi-bolt.exe"));
+		}
+		return candidates;
+	}
+	if (installEnv) {
+		candidates.push(joinForPlatform(platform, installEnv, "pi-bolt"));
+	}
+	if (home) {
+		candidates.push(joinForPlatform(platform, home, ".local", "bin", "pi-bolt"));
+		candidates.push(joinForPlatform(platform, home, ".pi-bolt", "pi-bolt"));
+	}
+	return candidates;
+}
+
+function shellArgToken(name: string): string {
+	if (/^[A-Za-z0-9._-]+$/.test(name)) return name;
+	return `'${name.replace(/'/g, "'\\''")}'`;
+}
+
+function shellProbe(
+	commands: readonly string[],
+	platform: NodeJS.Platform,
+	env: NodeJS.ProcessEnv,
+): { file: string; args: string[] } {
+	if (platform === "win32") {
+		if (commands.length === 1) {
+			return { file: "cmd.exe", args: ["/c", "where", commands[0]] };
+		}
+		return { file: "cmd.exe", args: ["/c", commands.map((cmd) => `where ${cmd}`).join(" || ")] };
+	}
 	const shell = platform === "darwin" ? "/bin/zsh" : env.SHELL || "/bin/bash";
-	return { file: shell, args: ["-lic", "command -v pi"] };
+	const script = commands.map((cmd) => `command -v ${shellArgToken(cmd)}`).join(" || ");
+	return { file: shell, args: ["-lic", script] };
 }
 
 function firstLine(output: string): string | undefined {
@@ -91,26 +170,29 @@ function firstLine(output: string): string | undefined {
 	return line;
 }
 
-/**
- * Resolves the pi executable once per window. The login-shell probe costs
- * seconds, so a success is cached and reused; a failure is not cached, so
- * installing pi later recovers without reloading the window. Concurrent calls
- * share one probe, and a probe that lands after `invalidate()` is discarded.
- */
 /** A failed lookup costs a login-shell spawn; do not repeat it immediately. */
 const NOT_FOUND_TTL_MS = 5_000;
 
+/**
+ * Resolves the pi / pi-bolt executable once per window per effective setting
+ * pair. Explicit overrides (`pi.executablePath` or `sidekick.executable`) are
+ * strict and never fall back to the other runtime. Default discovery prefers
+ * `pi-bolt` (PATH -> standard installer directories) before `pi` (PATH), then
+ * falls back to a single login-shell probe.
+ */
 export class PiExecutableResolver {
 	private cached: string | undefined;
+	private cachedKey: string | undefined;
 	private inFlight: Promise<string> | undefined;
 	private inFlightKey: string | undefined;
-	private failed: { at: number; error: Error } | undefined;
+	private failed: { at: number; key: string; error: Error } | undefined;
 	private generation = 0;
 
 	constructor(private readonly deps: ExecutableDeps = defaultDeps()) {}
 
 	invalidate(): void {
 		this.cached = undefined;
+		this.cachedKey = undefined;
 		this.failed = undefined;
 		this.inFlight = undefined;
 		this.inFlightKey = undefined;
@@ -121,27 +203,36 @@ export class PiExecutableResolver {
 		return (this.deps.now ?? Date.now)();
 	}
 
-	async resolve(configuredPath: string): Promise<string> {
-		if (this.cached) return this.cached;
-		if (this.failed && this.now() - this.failed.at < NOT_FOUND_TTL_MS) throw this.failed.error;
+	private home(): string {
+		return this.deps.homeDir ?? this.deps.env.HOME ?? this.deps.env.USERPROFILE ?? homedir();
+	}
 
-		const key = configuredPath.trim();
+	async resolve(configuredPath: string, settingsExecutable?: string): Promise<string> {
+		const vscodePath = configuredPath.trim();
+		const settingsExec = (settingsExecutable ?? "").trim();
+		const key = `${vscodePath}\0${settingsExec}`;
+
+		if (this.cached && this.cachedKey === key) return this.cached;
+		if (this.failed && this.failed.key === key && this.now() - this.failed.at < NOT_FOUND_TTL_MS) {
+			throw this.failed.error;
+		}
 		if (this.inFlight && this.inFlightKey === key) return this.inFlight;
 
 		const generation = this.generation;
 		let attempt: Promise<string> | undefined;
-		attempt = this.resolveUncached(key)
+		attempt = this.resolveUncached(vscodePath, settingsExec)
 			.then((found) => {
 				// A setting change during a slow login-shell probe must win.
 				if (generation === this.generation) {
 					this.cached = found;
+					this.cachedKey = key;
 					this.failed = undefined;
 				}
 				return found;
 			})
 			.catch((error: unknown) => {
 				if (generation === this.generation && error instanceof PiExecutableNotFoundError) {
-					this.failed = { at: this.now(), error };
+					this.failed = { at: this.now(), key, error };
 				}
 				throw error;
 			})
@@ -157,15 +248,15 @@ export class PiExecutableResolver {
 		return attempt;
 	}
 
-	private async resolveUncached(configured: string): Promise<string> {
-		if (configured.length > 0 && (await this.deps.exists(configured))) {
-			return configured;
+	private async probeStandardPiBolt(): Promise<string | undefined> {
+		for (const candidate of standardPiBoltCandidates(this.deps.platform, this.deps.env, this.home())) {
+			if (await this.deps.exists(candidate)) return candidate;
 		}
+		return undefined;
+	}
 
-		const onPath = await findOnPath("pi", this.deps.env.PATH, this.deps.exists, this.deps.platform);
-		if (onPath) return onPath;
-
-		const probe = shellProbe(this.deps.platform, this.deps.env);
+	private async probeShell(commands: readonly string[]): Promise<string | undefined> {
+		const probe = shellProbe(commands, this.deps.platform, this.deps.env);
 		let probed: string | undefined;
 		try {
 			probed = firstLine(await this.deps.runShell(probe.file, probe.args));
@@ -173,10 +264,56 @@ export class PiExecutableResolver {
 			probed = undefined;
 		}
 		if (probed && (await this.deps.exists(probed))) return probed;
+		return undefined;
+	}
 
-		const attempted = configured.length > 0 ? `Configured path: ${configured}. ` : "";
+	private async resolveStrict(value: string, settingName: string): Promise<string> {
+		if (isExplicitPath(value)) {
+			const candidate = expandTilde(value, this.home(), this.deps.platform);
+			if (await this.deps.exists(candidate)) return candidate;
+			throw new PiExecutableNotFoundError(
+				`Could not find configured executable "${value}" from "${settingName}". Update or clear "${settingName}".`,
+			);
+		}
+
+		const onPath = await findOnPath(value, this.deps.env.PATH, this.deps.exists, this.deps.platform);
+		if (onPath) return onPath;
+
+		if (value === "pi-bolt") {
+			const standard = await this.probeStandardPiBolt();
+			if (standard) return standard;
+		}
+
+		const probed = await this.probeShell([value]);
+		if (probed) return probed;
+
 		throw new PiExecutableNotFoundError(
-			`Could not find the pi executable. ${attempted}Set "pi.executablePath" to its location, or make sure pi is on your PATH.`,
+			`Could not find configured command "${value}" from "${settingName}". Install "${value}", or update or clear "${settingName}".`,
+		);
+	}
+
+	private async resolveUncached(vscodePath: string, settingsExec: string): Promise<string> {
+		if (vscodePath.length > 0) {
+			return this.resolveStrict(vscodePath, "pi.executablePath");
+		}
+		if (settingsExec.length > 0) {
+			return this.resolveStrict(settingsExec, "sidekick.executable");
+		}
+
+		const piBoltOnPath = await findOnPath("pi-bolt", this.deps.env.PATH, this.deps.exists, this.deps.platform);
+		if (piBoltOnPath) return piBoltOnPath;
+
+		const piBoltStandard = await this.probeStandardPiBolt();
+		if (piBoltStandard) return piBoltStandard;
+
+		const piOnPath = await findOnPath("pi", this.deps.env.PATH, this.deps.exists, this.deps.platform);
+		if (piOnPath) return piOnPath;
+
+		const probed = await this.probeShell(["pi-bolt", "pi"]);
+		if (probed) return probed;
+
+		throw new PiExecutableNotFoundError(
+			'Could not find pi-bolt or pi. Set "pi.executablePath" in VS Code settings or "sidekick.executable" in global Pi settings, or make sure pi-bolt or pi is on your PATH.',
 		);
 	}
 }
@@ -230,9 +367,9 @@ function collector() {
 }
 
 /**
- * Runs pi without a shell, rejecting with pi's own stderr on a non-zero exit or
- * after `timeoutMs`. Output is accumulated as buffers and decoded once, so a
- * thousand chunks do not allocate a thousand growing strings.
+ * Runs pi / pi-bolt without a shell (except Windows `.cmd`/`.bat` shims where
+ * Node requires a shell), rejecting with stderr on a non-zero exit or after
+ * `timeoutMs`. Output is accumulated as buffers and decoded once.
  */
 export function runPi(
 	executable: string,
@@ -248,10 +385,12 @@ export function runPi(
 			return;
 		}
 
+		const needsShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(executable);
 		const child = spawn(executable, args, {
 			cwd,
 			stdio: ["ignore", "pipe", "pipe"],
 			detached: process.platform !== "win32",
+			shell: needsShell,
 		});
 		const stdout = collector();
 		const stderr = collector();

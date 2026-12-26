@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
+### Added
+
+- Default `pi-bolt` discovery with automatic fallback to stock `pi`, checking `PATH`, standard Pi-Bolt installer folders (`~/.local/bin/pi-bolt`, `%USERPROFILE%\.pi-bolt\pi-bolt-win32-x64\pi-bolt.exe`), and the login shell.
+- Strict `sidekick.executable` override in global `~/.pi/agent/settings.json` (command name or `~`-expanded path) alongside strict `pi.executablePath` precedence, with reactive cache/update invalidation when either changes.
+- `piBolt.packages` overlay support under `pi-bolt` (additions, replacements, `-<source>` exclusions) for the Pi Extensions view and capability detection, ignored under stock `pi`.
+- Relay-session actions in the Sessions view: "New Relay Session" (`$(broadcast)`) in the view header and "Start as Relay" in each session row's context menu, shown automatically while `@meyverick/pi-bolt-relay` is installed, with unified `plain`/`lead`/`relay` single-terminal mode-mismatch tracking.
+- Runtime-aware update checks comparing `pi-bolt` against GitHub Releases (with npm `pi-bolt` fallback) and stock `pi` against `@earendil-works/pi-coding-agent`, with 30-minute freshness TTL, 60-second failure retry cooldown, and transient-failure badge preservation.
+
+### Fixed
+
+- Fixed login-shell executable probe destructuring (`{ stdout }` from `promisify(execFile)`) that previously converted the result object to `"[object Object]"`.
+- Trigger update checks on activation when the Sessions or Pi Extensions view is already visible, and raise the `--version` probe budget to 10 seconds.
+- Declare read-only messages capability in `bridge/pi-session-bridge.js` and `bridge/package.json` so sessions launched from Sidekick preserve Pi-Bolt's request byte cache.
+- Recognize `pi-bolt` and `pi-bin` terminals on window reload, strip `pi-bolt install` prefixes when installing packages, and handle Windows `.cmd`/`.bat` shims safely in `runPi()`.
+- Exclude `.github/**` and `package-lock.json` from VSIX packages and correct the README view count.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

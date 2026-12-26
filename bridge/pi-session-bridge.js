@@ -14,6 +14,9 @@ import { join } from "node:path";
 
 /** @param {any} pi */
 export default function sessionBridge(pi) {
+	// Declare read-only messages so Pi-Bolt keeps its request byte cache enabled.
+	pi?.registerCapabilities?.({ messagesReadOnly: true });
+
 	const terminalId = process.env.PI_VSCODE_TERMINAL_ID;
 	const identityDir = process.env.PI_VSCODE_IDENTITY_DIR;
 	if (!terminalId || !identityDir) return;

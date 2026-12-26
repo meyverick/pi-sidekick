@@ -5,6 +5,8 @@ const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 
 const {
+	applyPiBoltPackageOverlay,
+	isPiBoltRelayInstalled,
 	isPiTeamInstalled,
 	listPackages,
 	npmPackageName,
@@ -167,6 +169,89 @@ test("an unreadable local package fails closed", async () => {
 		mkdirSync(join(dir, "broken"));
 		writeFileSync(join(dir, "broken", "package.json"), "{ not json");
 		assert.equal(await isPiTeamInstalled([entry("./broken")], { global: dir }), false);
+	} finally {
+		cleanup();
+	}
+});
+
+test("reads sidekick.executable and piBolt.packages including object sources", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const file = writeSettings(dir, "settings.json", {
+			packages: ["npm:a", { source: "npm:b@1.0.0" }],
+			piBolt: {
+				packages: ["-npm:a", { source: "npm:c@2.0.0" }],
+			},
+			sidekick: {
+				executable: "  pi-bolt  ",
+			},
+		});
+		const settings = await readSettingsFile(file);
+		assert.deepEqual(settings.packages, ["npm:a", "npm:b@1.0.0"]);
+		assert.deepEqual(settings.piBoltPackages, ["-npm:a", "npm:c@2.0.0"]);
+		assert.equal(settings.sidekickExecutable, "pi-bolt");
+
+		const blankFile = writeSettings(dir, "blank.json", {
+			sidekick: { executable: "   " },
+		});
+		const blank = await readSettingsFile(blankFile);
+		assert.equal(blank.sidekickExecutable, undefined);
+	} finally {
+		cleanup();
+	}
+});
+
+test("applyPiBoltPackageOverlay adds, replaces in place, and excludes by identity", () => {
+	const base = "/agent";
+	const result = applyPiBoltPackageOverlay(
+		["npm:alpha@1.0.0", "npm:beta@1.0.0", "git:github.com/user/repo@v1", "./local-pkg"],
+		["-npm:beta", "npm:alpha@2.0.0", "git:github.com/user/repo@v2", "-./local-pkg", "npm:gamma"],
+		base,
+	);
+	assert.deepEqual(result, ["npm:alpha@2.0.0", "git:github.com/user/repo@v2", "npm:gamma"]);
+});
+
+test("listPackages applies piBolt.packages only under pi-bolt runtime", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		const globalSettings = writeSettings(dir, "global.json", {
+			packages: ["npm:shared@1.0.0", "npm:@meyverick/pi-team@0.6.0"],
+			piBolt: {
+				packages: ["-npm:@meyverick/pi-team", "npm:shared@2.0.0", "npm:@meyverick/pi-bolt-relay@0.1.0"],
+			},
+		});
+
+		const stockEntries = await listPackages({ globalSettings, runtime: "pi" });
+		assert.deepEqual(
+			stockEntries.map((item) => item.source),
+			["npm:shared@1.0.0", "npm:@meyverick/pi-team@0.6.0"],
+		);
+		assert.equal(await isPiTeamInstalled(stockEntries, { global: dir }), true);
+		assert.equal(await isPiBoltRelayInstalled(stockEntries, { global: dir }), false);
+
+		const boltEntries = await listPackages({ globalSettings, runtime: "pi-bolt" });
+		assert.deepEqual(
+			boltEntries.map((item) => item.source),
+			["npm:shared@2.0.0", "npm:@meyverick/pi-bolt-relay@0.1.0"],
+		);
+		assert.equal(await isPiTeamInstalled(boltEntries, { global: dir }), false);
+		assert.equal(await isPiBoltRelayInstalled(boltEntries, { global: dir }), true);
+	} finally {
+		cleanup();
+	}
+});
+
+test("pi-bolt-relay is detected from both npm and local path sources", async () => {
+	const { dir, cleanup } = tempDir();
+	try {
+		assert.equal(
+			await isPiBoltRelayInstalled([entry("npm:@meyverick/pi-bolt-relay@0.1.0")], { global: dir }),
+			true,
+		);
+		mkdirSync(join(dir, "relay"));
+		writeFileSync(join(dir, "relay", "package.json"), JSON.stringify({ name: "@meyverick/pi-bolt-relay" }));
+		assert.equal(await isPiBoltRelayInstalled([entry("./relay")], { global: dir }), true);
+		assert.equal(await isPiBoltRelayInstalled([entry("npm:something-else")], { global: dir }), false);
 	} finally {
 		cleanup();
 	}

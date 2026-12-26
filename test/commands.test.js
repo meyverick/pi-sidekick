@@ -12,12 +12,14 @@ const {
 	updateArgs,
 } = require("../dist/pi/commands.js");
 const {
+	defaultDeps,
 	findOnPath,
 	MUTATING_TIMEOUT_MS,
 	PiExecutableNotFoundError,
 	PiExecutableResolver,
 	PROBE_TIMEOUT_MS,
 	runPi,
+	VERSION_PROBE_TIMEOUT_MS,
 } = require("../dist/pi/executable.js");
 
 test("update passes the source and no scope flag", () => {
@@ -37,10 +39,13 @@ test("session arguments carry the absolute file when resuming", () => {
 	assert.deepEqual(sessionArgs(), []);
 });
 
-test("lead is appended after the session file, or alone for a new session", () => {
+test("lead and relay flags are appended after the session file, or alone for a new session", () => {
 	assert.deepEqual(sessionArgs("/tmp/a.jsonl", { lead: true }), ["--session", "/tmp/a.jsonl", "--lead"]);
 	assert.deepEqual(sessionArgs(undefined, { lead: true }), ["--lead"]);
 	assert.deepEqual(sessionArgs("/tmp/a.jsonl", { lead: false }), ["--session", "/tmp/a.jsonl"]);
+	assert.deepEqual(sessionArgs("/tmp/a.jsonl", { mode: "relay" }), ["--session", "/tmp/a.jsonl", "--relay"]);
+	assert.deepEqual(sessionArgs(undefined, { mode: "relay" }), ["--relay"]);
+	assert.deepEqual(sessionArgs("/tmp/a.jsonl", { mode: "plain" }), ["--session", "/tmp/a.jsonl"]);
 });
 
 test("install adds -l only for the workspace scope", () => {
@@ -71,6 +76,8 @@ test("a pasted install command is reduced to its source", () => {
 	assert.equal(normalizeInstallSource("pi install pi-token-speed -l"), "npm:pi-token-speed");
 	assert.equal(normalizeInstallSource("pi install npm:x --local"), "npm:x");
 	assert.equal(normalizeInstallSource('  "pi install npm:x"  '), "npm:x");
+	assert.equal(normalizeInstallSource("pi-bolt install npm:pi-token-speed -l"), "npm:pi-token-speed");
+	assert.equal(normalizeInstallSource("pi-bolt install @meyverick/pi-bolt-relay"), "npm:@meyverick/pi-bolt-relay");
 });
 
 test("quotes around a bare name are removed", () => {
@@ -134,11 +141,12 @@ test("falls back to the login shell and memoizes the result", async () => {
 	const resolver = new PiExecutableResolver({
 		env: { PATH: "" },
 		platform: "darwin",
+		homeDir: "/home/test",
 		exists: existsSet(new Set(["/usr/local/bin/pi"])),
 		runShell: async (file, args) => {
 			shellCalls += 1;
 			assert.equal(file, "/bin/zsh");
-			assert.deepEqual(args, ["-lic", "command -v pi"]);
+			assert.deepEqual(args, ["-lic", "command -v pi-bolt || command -v pi"]);
 			return "/usr/local/bin/pi\n";
 		},
 	});
@@ -232,6 +240,7 @@ test("runPi returns stdout on success and pi's stderr on failure", async () => {
 
 test("probes and mutations use different budgets", () => {
 	assert.equal(PROBE_TIMEOUT_MS, 5_000);
+	assert.equal(VERSION_PROBE_TIMEOUT_MS, 10_000);
 	assert.equal(MUTATING_TIMEOUT_MS, 600_000);
 });
 
@@ -324,20 +333,30 @@ test("a cancelled command is killed even when it ignores SIGTERM", async () => {
 
 test("PATH probing stops at the first match", async () => {
 	const calls = [];
-	const found = await findOnPath("pi", "/a:/b:/c", async (candidate) => {
-		calls.push(candidate);
-		return candidate === "/a/pi" || candidate === "/b/pi";
-	});
+	const found = await findOnPath(
+		"pi",
+		"/a:/b:/c",
+		async (candidate) => {
+			calls.push(candidate);
+			return candidate === "/a/pi" || candidate === "/b/pi";
+		},
+		"darwin",
+	);
 	assert.equal(found, "/a/pi");
 	assert.deepEqual(calls, ["/a/pi"], "directories after the match are not probed");
 });
 
 test("PATH precedence survives a miss before the match", async () => {
 	const calls = [];
-	const found = await findOnPath("pi", "/a:/b:/c", async (candidate) => {
-		calls.push(candidate);
-		return candidate === "/b/pi";
-	});
+	const found = await findOnPath(
+		"pi",
+		"/a:/b:/c",
+		async (candidate) => {
+			calls.push(candidate);
+			return candidate === "/b/pi";
+		},
+		"darwin",
+	);
 	assert.equal(found, "/b/pi");
 	assert.deepEqual(calls, ["/a/pi", "/b/pi"]);
 });
@@ -390,4 +409,72 @@ test("a probe that lands after invalidate is not cached", async () => {
 
 	assert.equal(await resolver.resolve("/other/pi"), "/other/pi", "the stale result must not win");
 	assert.equal(shellCalls, 1);
+});
+
+test("default resolution prefers pi-bolt on PATH and in standard installer directories over pi", async () => {
+	const resolverPath = new PiExecutableResolver({
+		env: { PATH: "/opt/bin" },
+		platform: "darwin",
+		homeDir: "/Users/dev",
+		exists: existsSet(new Set(["/opt/bin/pi-bolt", "/opt/bin/pi"])),
+		runShell: async () => "",
+	});
+	assert.equal(await resolverPath.resolve(""), "/opt/bin/pi-bolt");
+
+	const resolverStdPosix = new PiExecutableResolver({
+		env: { PATH: "/usr/local/bin" },
+		platform: "darwin",
+		homeDir: "/Users/dev",
+		exists: existsSet(new Set(["/Users/dev/.local/bin/pi-bolt", "/usr/local/bin/pi"])),
+		runShell: async () => "",
+	});
+	assert.equal(await resolverStdPosix.resolve(""), "/Users/dev/.local/bin/pi-bolt");
+
+	const resolverStdWin = new PiExecutableResolver({
+		env: { PATH: "C:\\Tools" },
+		platform: "win32",
+		homeDir: "C:\\Users\\dev",
+		exists: existsSet(new Set(["C:\\Users\\dev\\.pi-bolt\\pi-bolt-win32-x64\\pi-bolt.exe", "C:\\Tools\\pi.cmd"])),
+		runShell: async () => "",
+	});
+	assert.equal(await resolverStdWin.resolve(""), "C:\\Users\\dev\\.pi-bolt\\pi-bolt-win32-x64\\pi-bolt.exe");
+});
+
+test("strict overrides respect pi.executablePath > sidekick.executable and never fall back", async () => {
+	const resolver = new PiExecutableResolver({
+		env: { PATH: "/opt/bin" },
+		platform: "darwin",
+		homeDir: "/Users/dev",
+		exists: existsSet(new Set(["/opt/bin/pi-bolt", "/opt/bin/pi", "/Users/dev/custom/pi-bolt"])),
+		runShell: async () => "",
+	});
+
+	assert.equal(await resolver.resolve("", "pi"), "/opt/bin/pi");
+	assert.equal(await resolver.resolve("~/custom/pi-bolt", "pi"), "/Users/dev/custom/pi-bolt");
+
+	await assert.rejects(() => resolver.resolve("/missing/pi"), (error) => {
+		assert.ok(error instanceof PiExecutableNotFoundError);
+		assert.match(error.message, /pi\.executablePath/);
+		return true;
+	});
+
+	const noBolt = new PiExecutableResolver({
+		env: { PATH: "/opt/bin" },
+		platform: "darwin",
+		homeDir: "/Users/dev",
+		exists: existsSet(new Set(["/opt/bin/pi"])),
+		runShell: async () => "",
+	});
+	await assert.rejects(() => noBolt.resolve("", "pi-bolt"), (error) => {
+		assert.ok(error instanceof PiExecutableNotFoundError);
+		assert.match(error.message, /sidekick\.executable/);
+		assert.match(error.message, /pi-bolt/);
+		return true;
+	});
+});
+
+test("defaultDeps().runShell extracts stdout instead of stringifying the execFile result object", async () => {
+	const deps = defaultDeps();
+	const out = await deps.runShell(process.execPath, ["-e", "process.stdout.write('/bin/pi-bolt\\n')"]);
+	assert.equal(out.trim(), "/bin/pi-bolt");
 });

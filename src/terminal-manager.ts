@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
-import { sessionArgs } from "./pi/commands";
+import { sessionArgs, type SessionLaunchMode } from "./pi/commands";
 import type { PiExecutableResolver } from "./pi/executable";
 import { forgetTerminalReport, readTerminalReport, sweepTerminalReports } from "./pi/identity-report";
 
@@ -12,6 +12,8 @@ export interface OpenSessionInput {
 	sessionFile?: string;
 	/** Start the session as a pi-team lead coordinator (`--lead`). */
 	lead?: boolean;
+	/** Launch mode (`plain`, `lead`, or `relay`); takes precedence over `lead`. */
+	mode?: SessionLaunchMode;
 }
 
 function sessionFileFrom(args: readonly string[]): string | undefined {
@@ -19,22 +21,38 @@ function sessionFileFrom(args: readonly string[]): string | undefined {
 	return index === -1 ? undefined : args[index + 1];
 }
 
-/** A renamed binary is not detected; `pi` is what this extension launches. */
-function isPiShell(shellPath: string | undefined): boolean {
+function launchModeFromArgs(args: readonly string[] | undefined): SessionLaunchMode {
+	if (!args) return "plain";
+	if (args.includes("--relay")) return "relay";
+	if (args.includes("--lead")) return "lead";
+	return "plain";
+}
+
+function requestedModeOf(input: OpenSessionInput): SessionLaunchMode {
+	return input.mode ?? (input.lead ? "lead" : "plain");
+}
+
+const PI_SHELL_NAMES = new Set(["pi", "pi-bolt", "pi-bin"]);
+
+/** Recognizes stock `pi`, `pi-bolt`, and compiled `pi-bin` binaries (with Windows extensions). */
+export function isPiShell(shellPath: string | undefined): boolean {
 	if (!shellPath) return false;
-	return basename(shellPath).replace(/\.(exe|cmd|bat)$/i, "") === "pi";
+	const name = basename(shellPath.replace(/\\/g, "/"))
+		.replace(/\.(exe|cmd|bat)$/i, "")
+		.toLowerCase();
+	return PI_SHELL_NAMES.has(name);
 }
 
 /**
- * Opens pi sessions as terminals in the editor area, so they share the tab strip
- * with files, and keeps the set needed to broadcast `/reload`.
+ * Opens pi / pi-bolt sessions as terminals in the editor area, so they share the
+ * tab strip with files, and keeps the set needed to broadcast `/reload`.
  */
 export interface TrackedTerminal {
 	terminalId: string;
 	/** The file the terminal was launched with; the fallback when no report exists. */
 	sessionFile?: string;
-	/** Launch mode; undefined for terminals with no recorded arguments, treated as plain. */
-	lead?: boolean;
+	/** Launch mode recorded at open or re-adoption time. */
+	mode: SessionLaunchMode;
 }
 
 export class SessionTerminalManager implements vscode.Disposable {
@@ -46,6 +64,7 @@ export class SessionTerminalManager implements vscode.Disposable {
 		private readonly resolver: PiExecutableResolver,
 		private readonly identityDir: string,
 		private readonly bridgePath: string,
+		private readonly settingsExecutable: () => Promise<string | undefined> = async () => undefined,
 	) {
 		this.closeListener = vscode.window.onDidCloseTerminal((terminal) => {
 			const tracked = this.terminals.get(terminal);
@@ -69,22 +88,22 @@ export class SessionTerminalManager implements vscode.Disposable {
 			if (terminal.exitStatus !== undefined) continue;
 
 			const options = terminal.creationOptions as vscode.TerminalOptions;
-			const args = options?.shellArgs;
-			const lead = Array.isArray(args) ? args.includes("--lead") : undefined;
+			const args = Array.isArray(options?.shellArgs) ? options.shellArgs : undefined;
+			const mode = launchModeFromArgs(args);
 			const env = options?.env as Record<string, string | null | undefined> | undefined;
 			const launchedId = env?.PI_VSCODE_TERMINAL_ID ?? undefined;
 			if (launchedId) {
 				const reported = readTerminalReport(this.identityDir, launchedId)?.sessionFile;
-				this.terminals.set(terminal, { terminalId: launchedId, sessionFile: reported, lead });
+				this.terminals.set(terminal, { terminalId: launchedId, sessionFile: reported, mode });
 				continue;
 			}
 
-			const sessionFile = Array.isArray(args) ? sessionFileFrom(args) : undefined;
+			const sessionFile = args ? sessionFileFrom(args) : undefined;
 			if (sessionFile) {
-				this.terminals.set(terminal, { terminalId: randomUUID(), sessionFile, lead });
+				this.terminals.set(terminal, { terminalId: randomUUID(), sessionFile, mode });
 				continue;
 			}
-			if (isPiShell(options?.shellPath)) this.terminals.set(terminal, { terminalId: randomUUID(), lead });
+			if (isPiShell(options?.shellPath)) this.terminals.set(terminal, { terminalId: randomUUID(), mode });
 		}
 	}
 
@@ -94,19 +113,20 @@ export class SessionTerminalManager implements vscode.Disposable {
 	}
 
 	async open(input: OpenSessionInput): Promise<void> {
-		const executable = await this.resolver.resolve(configuredExecutablePath());
+		const executable = await this.resolver.resolve(configuredExecutablePath(), await this.settingsExecutable());
+		const mode = requestedModeOf(input);
 		const terminalId = randomUUID();
 		// No `name`: VS Code only listens to the shell's title sequence when the
 		// extension leaves the title alone, and pi sets it to the session name.
 		const terminal = vscode.window.createTerminal({
 			shellPath: executable,
-			shellArgs: [...sessionArgs(input.sessionFile, { lead: input.lead }), "-e", this.bridgePath],
+			shellArgs: [...sessionArgs(input.sessionFile, { mode }), "-e", this.bridgePath],
 			cwd: input.cwd,
 			iconPath: new vscode.ThemeIcon("hubot"),
 			location: vscode.TerminalLocation.Editor,
 			env: { PI_VSCODE_TERMINAL_ID: terminalId, PI_VSCODE_IDENTITY_DIR: this.identityDir },
 		});
-		this.terminals.set(terminal, { terminalId, sessionFile: input.sessionFile, lead: input.lead });
+		this.terminals.set(terminal, { terminalId, sessionFile: input.sessionFile, mode });
 		terminal.show(false);
 	}
 
@@ -131,16 +151,14 @@ export class SessionTerminalManager implements vscode.Disposable {
 	}
 
 	/**
-	 * A session file has one terminal, whatever mode it was started in: two pi
+	 * A session file has one terminal, whatever mode it was started in: two
 	 * processes appending to one file interleave writes. The mode is only
 	 * explained, never used to open a second tab.
 	 */
 	private explainModeMismatch(tracked: TrackedTerminal, input: OpenSessionInput): void {
-		const runningLead = tracked.lead === true;
-		const requestedLead = input.lead === true;
-		if (runningLead === requestedLead) return;
-		const runningMode = runningLead ? "lead" : "plain";
-		const requestedMode = requestedLead ? "lead" : "plain";
+		const runningMode = tracked.mode;
+		const requestedMode = requestedModeOf(input);
+		if (runningMode === requestedMode) return;
 		void vscode.window.showInformationMessage(
 			`This session is already open as a ${runningMode} session. Close its terminal to restart it as a ${requestedMode} session.`,
 		);

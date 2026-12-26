@@ -176,3 +176,22 @@ test("sweeps reports older than seven days", (t) => {
 test("sweeping a missing directory does not throw", (t) => {
 	sweepTerminalReports(join(tempDir(t), "missing"));
 });
+
+test("the bridge declares messagesReadOnly synchronously and stays safe without registerCapabilities", async () => {
+	const bridge = await import(pathToFileURL(join(__dirname, "..", "bridge", "pi-session-bridge.js")).href);
+	delete process.env.PI_VSCODE_TERMINAL_ID;
+	delete process.env.PI_VSCODE_IDENTITY_DIR;
+
+	const caps = [];
+	bridge.default({
+		registerCapabilities: (value) => caps.push(value),
+		on: () => {},
+	});
+	assert.deepEqual(caps, [{ messagesReadOnly: true }]);
+
+	// Stock pi without registerCapabilities must not throw.
+	bridge.default({ on: () => {} });
+
+	const bridgePkg = JSON.parse(readFileSync(join(__dirname, "..", "bridge", "package.json"), "utf8"));
+	assert.equal(bridgePkg.pi?.messages, "read-only");
+});

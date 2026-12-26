@@ -2,7 +2,7 @@
   "name": "pi-sidekick",
   "displayName": "Pi Sidekick",
   "description": "Session and extension sidebar for the pi coding agent",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "meyverick",
   "license": "MIT",
   "repository": {
@@ -57,12 +57,21 @@
         "icon": "$(organization)"
       },
       {
+        "command": "pi.session.newRelay",
+        "title": "New Relay Session",
+        "icon": "$(broadcast)"
+      },
+      {
         "command": "pi.session.open",
         "title": "Open Session"
       },
       {
         "command": "pi.session.openLead",
         "title": "Start as Lead"
+      },
+      {
+        "command": "pi.session.openRelay",
+        "title": "Start as Relay"
       },
       {
         "command": "pi.session.rename",
@@ -127,14 +136,19 @@
           "group": "navigation@2"
         },
         {
+          "command": "pi.session.newRelay",
+          "when": "view == pi.sessionsView && pi.relayInstalled",
+          "group": "navigation@3"
+        },
+        {
           "command": "pi.self.update",
           "when": "view == pi.sessionsView && pi.piUpdateAvailable",
-          "group": "navigation@3"
+          "group": "navigation@4"
         },
         {
           "command": "pi.updates.refresh",
           "when": "view == pi.sessionsView",
-          "group": "navigation@4"
+          "group": "navigation@5"
         },
         {
           "command": "pi.updates.refresh",
@@ -166,6 +180,11 @@
         {
           "command": "pi.session.openLead",
           "when": "view == pi.sessionsView && viewItem == piSessionItem && pi.teamInstalled",
+          "group": "0_action"
+        },
+        {
+          "command": "pi.session.openRelay",
+          "when": "view == pi.sessionsView && viewItem == piSessionItem && pi.relayInstalled",
           "group": "0_action"
         },
         {
@@ -201,7 +220,7 @@
         "pi.executablePath": {
           "type": "string",
           "default": "",
-          "description": "Path to the pi executable. Leave empty to resolve it from PATH, then from a login shell."
+          "description": "Strict override for the pi or pi-bolt executable (command name or path). Overrides sidekick.executable in ~/.pi/agent/settings.json. Leave empty to prefer pi-bolt and fall back to pi."
         }
       }
     },

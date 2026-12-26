@@ -3,8 +3,14 @@ import { basename, dirname, join } from "node:path";
 import { messageOf } from "./errors";
 import { PiExecutableResolver } from "./pi/executable";
 import { getAgentDir, getGlobalSettingsPath, getWorkspaceSettingsPath } from "./pi/paths";
-import { isPiTeamInstalled, listPackages } from "./pi/settings";
-import { mementoValidators } from "./pi/updates";
+import {
+	isPiBoltRelayInstalled,
+	isPiTeamInstalled,
+	listPackages,
+	readSettingsFile,
+	type PiRuntime,
+} from "./pi/settings";
+import { inferRuntimeFromExecutable, mementoValidators } from "./pi/updates";
 import { sessionLabel } from "./pi/sessions";
 import { ConfigTreeProvider } from "./config-view";
 import { SessionsTreeProvider, SessionItem, deleteSession, renameSession } from "./sessions-view";
@@ -51,6 +57,15 @@ async function pickWorkspaceFolder(): Promise<string | undefined> {
 	return picked?.path;
 }
 
+function sessionTargetOf(
+	argument: SessionItem | { filePath: string; label: string; cwd: string } | undefined,
+): { filePath: string; label: string; cwd: string } | undefined {
+	if (argument instanceof SessionItem) {
+		return { filePath: argument.summary.filePath, label: sessionLabel(argument.summary), cwd: argument.cwd };
+	}
+	return argument?.filePath ? argument : undefined;
+}
+
 export interface ActivationOptions {
 	/** Injected in tests; the real service talks to the registry. */
 	updates?: UpdateStatus;
@@ -60,20 +75,6 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 	const resolver = new PiExecutableResolver();
 	const identityDir = join(context.globalStorageUri.fsPath, "terminal-identity");
 	const bridgePath = join(context.extensionUri.fsPath, "bridge", "pi-session-bridge.js");
-	const terminals = new SessionTerminalManager(resolver, identityDir, bridgePath);
-	const sessions = new SessionsTreeProvider();
-	const subagentOutput = new SubagentOutputProvider();
-	const sessionViewer = new SessionViewerProvider();
-	const updates =
-		options?.updates ??
-		new UpdateService({
-			resolver,
-			configuredPath: configuredExecutablePath,
-			workspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
-			validators: mementoValidators(context.globalState),
-		});
-	const extensions = new ExtensionsTreeProvider(updates, undefined, () => void refreshTeamInstalled());
-	const config = new ConfigTreeProvider();
 
 	const packageSettingsPaths = () => {
 		const folder = vscode.workspace.workspaceFolders?.[0];
@@ -83,27 +84,84 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 		};
 	};
 
-	let teamInstalledRequest = 0;
-	const refreshTeamInstalled = async (): Promise<void> => {
-		const request = ++teamInstalledRequest;
+	const readSettingsExecutable = async (): Promise<string | undefined> => {
+		const settings = await readSettingsFile(getGlobalSettingsPath(getAgentDir()));
+		return settings?.sidekickExecutable;
+	};
+
+	const terminals = new SessionTerminalManager(resolver, identityDir, bridgePath, readSettingsExecutable);
+	const sessions = new SessionsTreeProvider();
+	const subagentOutput = new SubagentOutputProvider();
+	const sessionViewer = new SessionViewerProvider();
+	const updates =
+		options?.updates ??
+		new UpdateService({
+			resolver,
+			configuredPath: configuredExecutablePath,
+			settingsExecutable: readSettingsExecutable,
+			workspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+			validators: mementoValidators(context.globalState),
+		});
+
+	const resolveEffectiveRuntime = async (): Promise<PiRuntime> => {
+		if (updates.runtime) return updates.runtime;
+		const configured = configuredExecutablePath().trim();
+		if (configured.length > 0) return inferRuntimeFromExecutable(configured);
+		const settingsExec = await readSettingsExecutable();
+		if (settingsExec) return inferRuntimeFromExecutable(settingsExec);
+		try {
+			const resolved = await resolver.resolve("", undefined);
+			return inferRuntimeFromExecutable(resolved);
+		} catch {
+			return "pi";
+		}
+	};
+
+	const loadEffectivePackages = async () => {
+		const runtime = await resolveEffectiveRuntime();
+		return listPackages({ ...packageSettingsPaths(), runtime });
+	};
+
+	let capabilityRequest = 0;
+	const refreshInstalledCapabilities = async (): Promise<void> => {
+		const request = ++capabilityRequest;
 		const paths = packageSettingsPaths();
-		const entries = await listPackages(paths);
-		const installed = await isPiTeamInstalled(entries, {
+		const runtime = await resolveEffectiveRuntime();
+		const entries = await listPackages({ ...paths, runtime });
+		const dirs = {
 			global: dirname(paths.globalSettings),
 			workspace: paths.workspaceSettings ? dirname(paths.workspaceSettings) : undefined,
-		});
+		};
+		const [teamInstalled, relayInstalled] = await Promise.all([
+			isPiTeamInstalled(entries, dirs),
+			isPiBoltRelayInstalled(entries, dirs),
+		]);
 		// A slow read must not overwrite a newer answer.
-		if (request !== teamInstalledRequest) return;
-		await vscode.commands.executeCommand("setContext", "pi.teamInstalled", installed);
+		if (request !== capabilityRequest) return;
+		await Promise.all([
+			vscode.commands.executeCommand("setContext", "pi.teamInstalled", teamInstalled),
+			vscode.commands.executeCommand("setContext", "pi.relayInstalled", relayInstalled),
+		]);
 	};
+
+	const extensions = new ExtensionsTreeProvider(updates, loadEffectivePackages, () => {
+		void refreshInstalledCapabilities();
+	});
+	const config = new ConfigTreeProvider();
 
 	let settingsWatchers: vscode.Disposable[] = [];
 	const watchSettingsFiles = (): void => {
 		for (const watcher of settingsWatchers) watcher.dispose();
 		settingsWatchers = [];
 		const paths = packageSettingsPaths();
-		const onChange = (): void => extensions.refresh();
-		const watch = (filePath: string): void => {
+		const watch = (filePath: string, isGlobal: boolean): void => {
+			const onChange = (): void => {
+				if (isGlobal) {
+					resolver.invalidate();
+					updates.invalidate({ resetState: true });
+				}
+				extensions.refresh();
+			};
 			const watcher = vscode.workspace.createFileSystemWatcher(
 				new vscode.RelativePattern(vscode.Uri.file(dirname(filePath)), basename(filePath)),
 			);
@@ -112,15 +170,19 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			watcher.onDidDelete(onChange);
 			settingsWatchers.push(watcher);
 		};
-		watch(paths.globalSettings);
-		if (paths.workspaceSettings) watch(paths.workspaceSettings);
+		watch(paths.globalSettings, true);
+		if (paths.workspaceSettings) watch(paths.workspaceSettings, false);
 	};
 	watchSettingsFiles();
-	void refreshTeamInstalled();
+	void refreshInstalledCapabilities();
 
 	const sessionsView = vscode.window.createTreeView("pi.sessionsView", { treeDataProvider: sessions });
 	const extensionsView = vscode.window.createTreeView("pi.extensionsView", { treeDataProvider: extensions });
 	const configView = vscode.window.createTreeView("pi.configView", { treeDataProvider: config });
+
+	if (sessionsView.visible === true || extensionsView.visible === true) {
+		updates.ensureChecked();
+	}
 
 	const packageDeps = {
 		resolver,
@@ -128,16 +190,10 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 		provider: extensions,
 		updates,
 		configuredPath: configuredExecutablePath,
+		settingsExecutable: readSettingsExecutable,
 		workspaceRoot: () => vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
 	};
 	const renameDeps = { terminals, provider: sessions };
-
-	let updatesStarted = false;
-	const startUpdates = (): void => {
-		if (updatesStarted) return;
-		updatesStarted = true;
-		updates.ensureChecked();
-	};
 
 	void vscode.commands.executeCommand("setContext", "pi.piUpdateAvailable", updates.pi !== undefined);
 
@@ -162,20 +218,24 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			extensions.refresh();
 		}),
 		vscode.workspace.onDidChangeConfiguration((event) => {
-			if (event.affectsConfiguration("pi.executablePath")) resolver.invalidate();
+			if (event.affectsConfiguration("pi.executablePath")) {
+				resolver.invalidate();
+				updates.invalidate({ resetState: true });
+				extensions.refresh();
+			}
 		}),
 		sessionsView.onDidChangeVisibility((event) => {
 			sessions.setVisible(event.visible);
 			if (!event.visible) return;
 			sessions.refresh();
-			startUpdates();
+			updates.ensureChecked();
 		}),
 		vscode.workspace.registerTextDocumentContentProvider(SUBAGENT_OUTPUT_SCHEME, subagentOutput),
 		vscode.workspace.registerTextDocumentContentProvider(SESSION_VIEW_SCHEME, sessionViewer),
 		extensionsView.onDidChangeVisibility((event) => {
 			if (!event.visible) return;
 			extensions.refresh();
-			startUpdates();
+			updates.ensureChecked();
 		}),
 		configView.onDidChangeVisibility((event) => {
 			if (event.visible) config.refresh();
@@ -185,7 +245,7 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			const cwd = await pickWorkspaceFolder();
 			if (!cwd) return;
 			try {
-				await terminals.open({ cwd, label: "new session" });
+				await terminals.open({ cwd, label: "new session", mode: "plain" });
 				sessions.refresh();
 			} catch (error) {
 				void vscode.window.showErrorMessage(messageOf(error));
@@ -196,7 +256,18 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			const cwd = await pickWorkspaceFolder();
 			if (!cwd) return;
 			try {
-				await terminals.open({ cwd, label: "new lead session", lead: true });
+				await terminals.open({ cwd, label: "new lead session", mode: "lead" });
+				sessions.refresh();
+			} catch (error) {
+				void vscode.window.showErrorMessage(messageOf(error));
+			}
+		}),
+
+		vscode.commands.registerCommand("pi.session.newRelay", async () => {
+			const cwd = await pickWorkspaceFolder();
+			if (!cwd) return;
+			try {
+				await terminals.open({ cwd, label: "new relay session", mode: "relay" });
 				sessions.refresh();
 			} catch (error) {
 				void vscode.window.showErrorMessage(messageOf(error));
@@ -207,7 +278,12 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			"pi.session.open",
 			async (argument: { filePath: string; label: string; cwd: string }) => {
 				try {
-					await terminals.openOrFocus({ cwd: argument.cwd, label: argument.label, sessionFile: argument.filePath });
+					await terminals.openOrFocus({
+						cwd: argument.cwd,
+						label: argument.label,
+						sessionFile: argument.filePath,
+						mode: "plain",
+					});
 					sessions.refresh();
 				} catch (error) {
 					void vscode.window.showErrorMessage(messageOf(error));
@@ -220,16 +296,32 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			// A context-menu click passes the tree item itself; other callers pass the plain shape.
 			async (argument: SessionItem | { filePath: string; label: string; cwd: string } | undefined) => {
 				try {
-					const target =
-						argument instanceof SessionItem
-							? { filePath: argument.summary.filePath, label: sessionLabel(argument.summary), cwd: argument.cwd }
-							: argument;
-					if (!target?.filePath) return;
+					const target = sessionTargetOf(argument);
+					if (!target) return;
 					await terminals.openOrFocus({
 						cwd: target.cwd,
 						label: target.label,
 						sessionFile: target.filePath,
-						lead: true,
+						mode: "lead",
+					});
+					sessions.refresh();
+				} catch (error) {
+					void vscode.window.showErrorMessage(messageOf(error));
+				}
+			},
+		),
+
+		vscode.commands.registerCommand(
+			"pi.session.openRelay",
+			async (argument: SessionItem | { filePath: string; label: string; cwd: string } | undefined) => {
+				try {
+					const target = sessionTargetOf(argument);
+					if (!target) return;
+					await terminals.openOrFocus({
+						cwd: target.cwd,
+						label: target.label,
+						sessionFile: target.filePath,
+						mode: "relay",
 					});
 					sessions.refresh();
 				} catch (error) {
@@ -267,7 +359,13 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			item instanceof PiPackageItem ? uninstallPackage(item, packageDeps) : undefined,
 		),
 		vscode.commands.registerCommand("pi.self.update", () =>
-			updatePi({ resolver, configuredPath: configuredExecutablePath, updates, terminals }),
+			updatePi({
+				resolver,
+				configuredPath: configuredExecutablePath,
+				settingsExecutable: readSettingsExecutable,
+				updates,
+				terminals,
+			}),
 		),
 		vscode.commands.registerCommand("pi.updates.refresh", () => updates.invalidate()),
 		vscode.commands.registerCommand("pi.config.refresh", () => config.refresh()),

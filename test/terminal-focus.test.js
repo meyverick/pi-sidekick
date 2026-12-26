@@ -216,3 +216,59 @@ test("a quick lead activation on an in-flight plain open explains the mode", asy
 	assert.equal(state.messages.length, 1, "the mode difference is explained");
 	assert.match(state.messages[0], /already open as a plain session/);
 });
+
+test("isPiShell recognizes pi, pi-bolt, and pi-bin across platforms", () => {
+	const state = {};
+	const { isPiShell } = requireWithFake("../dist/terminal-manager.js", createFakeVscode(state));
+	assert.equal(isPiShell("/usr/local/bin/pi"), true);
+	assert.equal(isPiShell("/Users/dev/.local/bin/pi-bolt"), true);
+	assert.equal(isPiShell("C:\\Users\\dev\\.pi-bolt\\pi-bolt-win32-x64\\pi-bolt.exe"), true);
+	assert.equal(isPiShell("C:\\Tools\\pi.cmd"), true);
+	assert.equal(isPiShell("/opt/pi-bin"), true);
+	assert.equal(isPiShell("/bin/zsh"), false);
+	assert.equal(isPiShell(undefined), false);
+});
+
+test("relay launch mode passes --relay, shares single terminal, and explains mismatches", async (t) => {
+	const { state, manager } = setup(t);
+	await manager.open({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", mode: "relay" });
+	assert.deepEqual(state.created[0].shellArgs.slice(0, 3), ["--session", "/s1.jsonl", "--relay"]);
+
+	await manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", mode: "relay" });
+	assert.equal(state.created.length, 1);
+	assert.deepEqual(state.messages, []);
+
+	await manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", mode: "plain" });
+	assert.equal(state.created.length, 1);
+	assert.equal(state.messages.length, 1);
+	assert.match(state.messages[0], /already open as a relay session/);
+	assert.match(state.messages[0], /restart it as a plain session/);
+});
+
+test("settingsExecutable override is threaded into terminal resolution", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-focus-"));
+	const identityDir = join(root, "identity");
+	mkdirSync(identityDir, { recursive: true });
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+
+	const calls = [];
+	const state = {};
+	const fake = createFakeVscode(state);
+	const { SessionTerminalManager } = requireWithFake("../dist/terminal-manager.js", fake);
+	const manager = new SessionTerminalManager(
+		{
+			resolve: async (configured, settingsExec) => {
+				calls.push({ configured, settingsExec });
+				return "/custom/pi-bolt";
+			},
+		},
+		identityDir,
+		"/fake/bridge.js",
+		async () => "pi-bolt",
+	);
+	t.after(() => manager.dispose());
+
+	await manager.open({ cwd: "/w", label: "new" });
+	assert.deepEqual(calls, [{ configured: "", settingsExec: "pi-bolt" }]);
+	assert.equal(state.created[0].shellPath, "/custom/pi-bolt");
+});
