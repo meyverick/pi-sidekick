@@ -47,7 +47,7 @@ node -e "require('./package.json').main" >/dev/null || {
   echo "FAIL: package.json has no main"
   exit 1
 }
-head -n 1 README.md | grep -q '^> \*Architected and directed by Human Intelligence' || {
+head -n 1 README.md | grep -q '^> \*Engineered through \*\*precision AI orchestration\*\*' || {
   echo "FAIL: README.md line 1 must be the workspace epigraph"
   exit 1
 }

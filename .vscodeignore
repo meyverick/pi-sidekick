@@ -1,6 +1,7 @@
 src/**
 test/**
 scripts/**
+wiki/**
 .github/**
 tsconfig.json
 package-lock.json
