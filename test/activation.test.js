@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const Module = require("node:module");
-const { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 
@@ -17,10 +17,27 @@ const { readSessionSummary } = require("../dist/pi/sessions.js");
 let sharedStubBinary;
 function stubExecutable() {
 	if (!sharedStubBinary) {
-		sharedStubBinary = join(mkdtempSync(join(tmpdir(), "pi-fake-bin-")), "pi");
-		writeFileSync(sharedStubBinary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+		sharedStubBinary = writeFakePi(join(mkdtempSync(join(tmpdir(), "pi-fake-bin-")), "pi"), "process.exit(0);");
 	}
 	return sharedStubBinary;
+}
+
+/**
+ * Writes a fake pi executable from a Node script body. POSIX gets an
+ * executable sh wrapper that execs node (so the pid is node's); Windows gets
+ * a .cmd shim, the only extensionless spawn Windows accepts is none at all.
+ * Returns the path to configure as the executable.
+ */
+function writeFakePi(filePath, body) {
+	const scriptPath = `${filePath}.js`;
+	writeFileSync(scriptPath, body);
+	if (process.platform === "win32") {
+		const cmdPath = `${filePath}.cmd`;
+		writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\nexit /b %ERRORLEVEL%\r\n`);
+		return cmdPath;
+	}
+	writeFileSync(filePath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`, { mode: 0o755 });
+	return filePath;
 }
 
 /**
@@ -416,8 +433,7 @@ test("opening a session launches the editor terminal on the exact file", async (
 	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
 	const { root } = setup(t, { workspacePath });
 
-	const fakeBinary = join(root, "pi");
-	writeFileSync(fakeBinary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+	const fakeBinary = writeFakePi(join(root, "pi"), "process.exit(0);");
 
 	const state = {
 		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
@@ -457,8 +473,7 @@ test("a failing pi surfaces its stderr and claims no success", async (t) => {
 	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
 	const { root } = setup(t, { workspacePath });
 
-	const failingBinary = join(root, "pi-failing");
-	writeFileSync(failingBinary, "#!/bin/sh\nprintf 'boom: bad source\\n' >&2\nexit 3\n", { mode: 0o755 });
+	const failingBinary = writeFakePi(join(root, "pi-failing"), "process.stderr.write('boom: bad source\\n'); process.exit(3);");
 
 	const state = {
 		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
@@ -490,8 +505,7 @@ test("updating a package reports success and reloads open sessions", async (t) =
 	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
 	const { root } = setup(t, { workspacePath });
 
-	const fakeBinary = join(root, "pi");
-	writeFileSync(fakeBinary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+	const fakeBinary = writeFakePi(join(root, "pi"), "process.exit(0);");
 
 	const state = {
 		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
@@ -563,6 +577,11 @@ test("an unnamed session is labelled with its identifier", async (t) => {
 			JSON.stringify({ type: "message", message: { role: "user", content: '<skill name="openspec-explore">Refer' } }) +
 			"\n",
 	);
+	// Newest first is by mtime; make the precondition explicit instead of
+	// relying on the two fixture writes landing in different clock ticks
+	// (they share one on fast filesystems).
+	const future = new Date(Date.now() + 60_000);
+	utimesSync(join(sessionsDir, "unnamed.jsonl"), future, future);
 
 	const state = {
 		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
@@ -608,8 +627,7 @@ test("rename is refused while the session is open in a terminal", async (t) => {
 	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
 	const { root, sessionsDir } = setup(t, { workspacePath });
 
-	const fakeBinary = join(root, "pi");
-	writeFileSync(fakeBinary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+	const fakeBinary = writeFakePi(join(root, "pi"), "process.exit(0);");
 
 	const state = {
 		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
@@ -642,8 +660,10 @@ test("install normalizes the pasted command and targets the group's scope", asyn
 	const { root } = setup(t, { workspacePath });
 
 	const argvFile = join(root, "argv.txt");
-	const fakeBinary = join(root, "pi");
-	writeFileSync(fakeBinary, '#!/bin/sh\nprintf "%s\\n" "$@" > "$PI_TEST_ARGV"\npwd >> "$PI_TEST_ARGV"\nexit 0\n', { mode: 0o755 });
+	const fakeBinary = writeFakePi(
+		join(root, "pi"),
+		`require("node:fs").writeFileSync(process.env.PI_TEST_ARGV, [...process.argv.slice(2), require("node:fs").realpathSync(process.cwd())].join("\\n") + "\\n");`,
+	);
 
 	const previousArgv = process.env.PI_TEST_ARGV;
 	process.env.PI_TEST_ARGV = argvFile;
@@ -823,8 +843,10 @@ test("pi self-update is refused while a session is running", async (t) => {
 	const { root } = setup(t, { workspacePath });
 
 	const argvFile = join(root, "self-argv.txt");
-	const fakeBinary = join(root, "pi");
-	writeFileSync(fakeBinary, '#!/bin/sh\nprintf "%s\\n" "$@" > "$PI_TEST_ARGV"\nexit 0\n', { mode: 0o755 });
+	const fakeBinary = writeFakePi(
+		join(root, "pi"),
+		'require("node:fs").writeFileSync(process.env.PI_TEST_ARGV, process.argv.slice(2).join("\\n") + "\\n");',
+	);
 
 	const previousArgv = process.env.PI_TEST_ARGV;
 	process.env.PI_TEST_ARGV = argvFile;
@@ -859,8 +881,10 @@ test("pi self-update runs when no session is open", async (t) => {
 	const { root } = setup(t, { workspacePath });
 
 	const argvFile = join(root, "self-argv-ok.txt");
-	const fakeBinary = join(root, "pi-ok");
-	writeFileSync(fakeBinary, '#!/bin/sh\nprintf "%s\\n" "$@" > "$PI_TEST_ARGV"\nexit 0\n', { mode: 0o755 });
+	const fakeBinary = writeFakePi(
+		join(root, "pi-ok"),
+		'require("node:fs").writeFileSync(process.env.PI_TEST_ARGV, process.argv.slice(2).join("\\n") + "\\n");',
+	);
 
 	const previousArgv = process.env.PI_TEST_ARGV;
 	process.env.PI_TEST_ARGV = argvFile;
@@ -1077,8 +1101,7 @@ test("relay commands open new and existing sessions with --relay", async (t) => 
 	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
 	const { root } = setup(t, { workspacePath });
 
-	const fakeBinary = join(root, "pi-bolt");
-	writeFileSync(fakeBinary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+	const fakeBinary = writeFakePi(join(root, "pi-bolt"), "process.exit(0);");
 
 	const state = {
 		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],
@@ -1511,8 +1534,7 @@ test("row-scoped commands invoked without a row do nothing", async (t) => {
 test("a cancelled install warns, refreshes the list, and reloads nothing", async (t) => {
 	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
 	const { root, sessionsDir } = setup(t, { workspacePath });
-	const fakeBinary = join(root, "pi-slow");
-	writeFileSync(fakeBinary, '#!/bin/sh\ntrap "" TERM\nsleep 30\n', { mode: 0o755 });
+	const fakeBinary = writeFakePi(join(root, "pi-slow"), "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);");
 
 	const state = {
 		workspaceFolders: [{ name: "ws", uri: { fsPath: workspacePath } }],

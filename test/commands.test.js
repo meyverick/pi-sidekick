@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { existsSync, mkdtempSync, readFileSync, rmSync } = require("node:fs");
+const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 
@@ -227,9 +227,9 @@ test("ignores an empty shell probe result", async () => {
 });
 
 test("runPi returns stdout on success and pi's stderr on failure", async () => {
-	assert.equal(await runPi("/bin/sh", ["-c", "printf done"]), "done");
+	assert.equal(await runPi(process.execPath, ["-e", "process.stdout.write('done')"]), "done");
 	await assert.rejects(
-		() => runPi("/bin/sh", ["-c", "printf 'boom: bad source' >&2; exit 3"]),
+		() => runPi(process.execPath, ["-e", "process.stderr.write('boom: bad source'); process.exit(3)"]),
 		(error) => {
 			assert.equal(error.message, "boom: bad source");
 			return true;
@@ -246,11 +246,12 @@ test("probes and mutations use different budgets", () => {
 test("a hung command is terminated together with its children", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-timeout-"));
 	const marker = join(dir, "survived");
+	// The grandchild outlives the direct child unless the whole tree is
+	// killed: a process-group signal on POSIX, taskkill /T on Windows.
+	const grandchild = `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, ""), 1000)`;
+	const parent = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(grandchild)}], { stdio: "ignore" }); setInterval(() => {}, 1000);`;
 	try {
-		await assert.rejects(
-			() => runPi("/bin/sh", ["-c", `( sleep 1; touch '${marker}' )`], undefined, 100),
-			/timed out/,
-		);
+		await assert.rejects(() => runPi(process.execPath, ["-e", parent], undefined, 100), /timed out/);
 		await new Promise((resolve) => setTimeout(resolve, 1500));
 		assert.equal(existsSync(marker), false, "the grandchild must not outlive the timeout");
 	} finally {
@@ -259,7 +260,7 @@ test("a hung command is terminated together with its children", async () => {
 });
 
 test("multi-byte output survives chunk boundaries", async () => {
-	const out = await runPi("/bin/sh", ["-c", "printf 'é%.0s' $(seq 1 200000)"]);
+	const out = await runPi(process.execPath, ["-e", "process.stdout.write('é'.repeat(200000))"]);
 	assert.equal(out.length, 200000);
 	assert.equal(out, "é".repeat(200000));
 });
@@ -278,7 +279,8 @@ test("an already-cancelled token rejects without spawning", async () => {
 			onCancellationRequested: () => ({ dispose: () => {} }),
 		};
 		await assert.rejects(
-			() => runPi("/bin/sh", ["-c", `touch '${marker}'`], undefined, 1000, token),
+			() =>
+				runPi(process.execPath, ["-e", `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "")`], undefined, 1000, token),
 			/cancelled/,
 		);
 		await new Promise((resolve) => setTimeout(resolve, 100));
@@ -291,7 +293,7 @@ test("an already-cancelled token rejects without spawning", async () => {
 test("a cancelled command is killed even when it ignores SIGTERM", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-cancel-"));
 	const marker = join(dir, "pid");
-	const script = `trap "" TERM; echo $$ > '${marker}'; while true; do sleep 1; done`;
+	const script = `process.on("SIGTERM", () => {}); require("node:fs").writeFileSync(${JSON.stringify(marker)}, String(process.pid)); setInterval(() => {}, 1000);`;
 	let timer;
 	const token = {
 		isCancellationRequested: false,
@@ -302,10 +304,7 @@ test("a cancelled command is killed even when it ignores SIGTERM", async () => {
 	};
 	try {
 		const started = Date.now();
-		await assert.rejects(
-			() => runPi("/bin/sh", ["-c", script], undefined, 60_000, token),
-			/cancelled/,
-		);
+		await assert.rejects(() => runPi(process.execPath, ["-e", script], undefined, 60_000, token), /cancelled/);
 		assert.ok(Date.now() - started < 5_000, "cancellation settles immediately");
 
 		const pid = Number(readFileSync(marker, "utf8").trim());
@@ -323,6 +322,190 @@ test("a cancelled command is killed even when it ignores SIGTERM", async () => {
 	} finally {
 		try {
 			process.kill(Number(readFileSync(marker, "utf8").trim()), "SIGKILL");
+		} catch {
+			// Already gone or never recorded.
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+// Windows tree-kill tests: the taskkill path taken by signalTree exists only
+// on win32, so both skip elsewhere.
+const win32Only =
+	process.platform === "win32" ? false : "Windows taskkill tree-kill does not exist on this platform";
+
+async function withEnv(patch, run) {
+	const previous = new Map(Object.keys(patch).map((key) => [key, process.env[key]]));
+	for (const [key, value] of Object.entries(patch)) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
+	}
+	try {
+		return await run();
+	} finally {
+		for (const [key, value] of previous) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+}
+
+function pidAlive(pid) {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function waitForPidDeath(pid) {
+	const deadline = Date.now() + 3_000;
+	while (pidAlive(pid) && Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	}
+	assert.equal(pidAlive(pid), false, "the cancelled process must die");
+}
+
+async function readPidFile(pidFile) {
+	const deadline = Date.now() + 3_000;
+	while (!existsSync(pidFile) && Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	return Number(readFileSync(pidFile, "utf8").trim());
+}
+
+function cancelAfter(ms) {
+	let timer;
+	return {
+		isCancellationRequested: false,
+		onCancellationRequested(listener) {
+			timer = setTimeout(listener, ms);
+			return { dispose: () => clearTimeout(timer) };
+		},
+	};
+}
+
+function findCsc() {
+	const realRoot = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+	return [
+		join(realRoot, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe"),
+		join(realRoot, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe"),
+	].find((candidate) => existsSync(candidate));
+}
+
+/**
+ * Compiles a fake taskkill.exe that appends "ran" to logPath on every
+ * invocation and exits 0. With kill=true it also kills the /pid target;
+ * with kill=false it kills nothing, so a caller trusting its exit 0 leaves
+ * the target alive. A renamed node.exe cannot stand in: starting node under
+ * a fake SystemRoot crashes its CSPRNG init.
+ */
+function compileFakeTaskkill(csc, sourcePath, exePath, logPath, kill) {
+	const killBlock = kill
+		? "for(int i=0;i<args.Length-1;i++){if(args[i]==\"/pid\"){int pid;" +
+			"if(int.TryParse(args[i+1],out pid)){try{Process.GetProcessById(pid).Kill();}catch{}}}}"
+		: "";
+	writeFileSync(
+		sourcePath,
+		"using System;using System.Diagnostics;using System.IO;" +
+			"class P{static int Main(string[] args){" +
+			`File.AppendAllText(${JSON.stringify(logPath)},"ran\\n");` +
+			killBlock +
+			"return 0;}}",
+	);
+	require("node:child_process").execFileSync(csc, ["/nologo", `/out:${exePath}`, sourcePath]);
+}
+
+test("a PATH-planted taskkill is not run on Windows", { skip: win32Only }, async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-taskkill-path-"));
+	const bin = join(dir, "bin");
+	mkdirSync(bin, { recursive: true });
+	const plantedMarker = join(dir, "planted-ran");
+	writeFileSync(plantedMarker, "");
+	const csc = findCsc();
+	if (!csc) {
+		t.skip("csc.exe not available to build the planted taskkill.exe");
+		rmSync(dir, { recursive: true, force: true });
+		return;
+	}
+	// A compiled taskkill.exe in the first PATH dir: bare spawnSync("taskkill")
+	// finds and runs it (a .cmd shim never runs that way), its exit 0 then
+	// suppresses the child.kill fallback and leaves the child alive.
+	compileFakeTaskkill(csc, join(dir, "planted.cs"), join(bin, "taskkill.exe"), plantedMarker, false);
+	const pidFile = join(dir, "pid");
+	const script = `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+	try {
+		await withEnv({ PATH: `${bin};${process.env.PATH ?? ""}` }, async () => {
+			await assert.rejects(
+				() => runPi(process.execPath, ["-e", script], undefined, 60_000, cancelAfter(300)),
+				/cancelled/,
+			);
+		});
+		const pid = await readPidFile(pidFile);
+		await waitForPidDeath(pid);
+		assert.equal(readFileSync(plantedMarker, "utf8"), "", "the planted taskkill.exe must never run");
+	} finally {
+		try {
+			process.kill(await readPidFile(pidFile).catch(() => 0), "SIGKILL");
+		} catch {
+			// Already gone or never recorded.
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("one cancel issues one Windows tree kill", { skip: win32Only }, async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-taskkill-once-"));
+	const fakeRoot = join(dir, "root");
+	const system32 = join(fakeRoot, "System32");
+	mkdirSync(system32, { recursive: true });
+	const calls = join(dir, "calls.txt");
+	writeFileSync(calls, "");
+	const csc = findCsc();
+	if (!csc) {
+		t.skip("csc.exe not available to build the fake taskkill.exe");
+		rmSync(dir, { recursive: true, force: true });
+		return;
+	}
+	const fakeTaskkill = join(system32, "taskkill.exe");
+	compileFakeTaskkill(csc, join(dir, "fake-taskkill.cs"), fakeTaskkill, calls, true);
+	const pidFile = join(dir, "pid");
+	const script = `require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`;
+	const originalSystemRoot = process.env.SystemRoot;
+	try {
+		let fireCancel;
+		const token = {
+			isCancellationRequested: false,
+			onCancellationRequested(listener) {
+				fireCancel = listener;
+				return { dispose: () => {} };
+			},
+		};
+		const pending = runPi(process.execPath, ["-e", script], undefined, 60_000, token);
+		const pid = await readPidFile(pidFile);
+		// Point taskkill resolution at the fake only now: the child already
+		// started under the real SystemRoot and must not inherit the fake.
+		// The fake stays in place until after the grace-window wait and the
+		// assertion below (restored in the outer finally): restoring it at
+		// rejection would let a stray grace kill reach the real taskkill
+		// unlogged and this test would pass vacuously.
+		process.env.SystemRoot = fakeRoot;
+		fireCancel();
+		await assert.rejects(pending, /cancelled/);
+		await waitForPidDeath(pid);
+		// Outlast the 2s POSIX grace timer: a second kill would append a line.
+		await new Promise((resolve) => setTimeout(resolve, 2_600));
+		assert.deepEqual(
+			readFileSync(calls, "utf8").trim().split("\n").filter(Boolean),
+			["ran"],
+			"exactly one tree kill per cancel",
+		);
+	} finally {
+		if (originalSystemRoot === undefined) delete process.env.SystemRoot;
+		else process.env.SystemRoot = originalSystemRoot;
+		try {
+			process.kill(await readPidFile(pidFile).catch(() => 0), "SIGKILL");
 		} catch {
 			// Already gone or never recorded.
 		}

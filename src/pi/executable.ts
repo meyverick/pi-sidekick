@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { access } from "node:fs/promises";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
@@ -327,11 +327,45 @@ export interface CancellationLike {
 /** How long a terminated process group gets before it is killed outright. */
 const KILL_GRACE_MS = 2_000;
 
+/** A hung taskkill must not block the extension host. */
+const TASKKILL_TIMEOUT_MS = 5_000;
+
+/** Absolute System32 taskkill: a PATH-planted namesake must never run. */
+function taskkillPath(): string {
+	const root =
+		process.env.SystemRoot?.trim() ||
+		process.env.SYSTEMROOT?.trim() ||
+		process.env.windir?.trim() ||
+		process.env.WINDIR?.trim() ||
+		"C:\\Windows";
+	return win32.join(root, "System32", "taskkill.exe");
+}
+
 function signalTree(child: ChildProcess, pid: number, signal: NodeJS.Signals): void {
+	if (process.platform === "win32") {
+		// Windows has no process-group signal and child.kill() reaches only the
+		// direct child (often a .cmd shim), leaving npm a live orphan. taskkill
+		// /T walks the whole tree; /F matches child.kill()'s existing forceful
+		// termination of the direct child, so descendants get no less.
+		try {
+			const result = spawnSync(taskkillPath(), ["/pid", String(pid), "/T", "/F"], {
+				stdio: "ignore",
+				timeout: TASKKILL_TIMEOUT_MS,
+			});
+			if (result.status === 0) return;
+		} catch {
+			// taskkill unavailable: fall through to the direct kill below.
+		}
+		try {
+			child.kill(signal);
+		} catch {
+			// Already gone.
+		}
+		return;
+	}
 	try {
 		// The child starts its own group (detached), so the signal reaches npm too.
-		if (process.platform === "win32") child.kill(signal);
-		else process.kill(-pid, signal);
+		process.kill(-pid, signal);
 	} catch {
 		try {
 			child.kill(signal);
@@ -345,6 +379,9 @@ function killProcessTree(child: ChildProcess): void {
 	const pid = child.pid;
 	if (pid === undefined) return;
 	signalTree(child, pid, "SIGTERM");
+	// taskkill /F is already final on Windows: a delayed second run could hit a
+	// recycled PID and kill an unrelated tree, so no grace kill is scheduled.
+	if (process.platform === "win32") return;
 	// A wedged npm can ignore SIGTERM; the caller has already given up on it.
 	setTimeout(() => signalTree(child, pid, "SIGKILL"), KILL_GRACE_MS).unref();
 }

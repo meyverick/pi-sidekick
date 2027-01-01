@@ -376,5 +376,9 @@ export async function listSessions(sessionDir: string, options: ListSessionsOpti
 	});
 	await Promise.all(workers);
 
-	return summaries.sort((a, b) => b.lastActivity - a.lastActivity);
+	// Equal mtimes (sub-millisecond writes, coarse filesystem clocks) keep the
+	// listing stable across refreshes instead of following read-completion
+	// order. Pi session filenames lead with their creation timestamp, so a
+	// descending path tie-break still puts the newer session first.
+	return summaries.sort((a, b) => b.lastActivity - a.lastActivity || (a.filePath < b.filePath ? 1 : a.filePath > b.filePath ? -1 : 0));
 }

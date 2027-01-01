@@ -276,14 +276,14 @@ test("an unreadable session file lists its runs flat", async (t) => {
 	writeRun(runRoot, { runId: "r2", sessionFile, startedAt: 1000 });
 	const top = await provider.getChildren(undefined);
 	assert.equal(top.length, 1);
-	// Remove read permission so turn parsing fails but run files still read.
-	const { chmodSync } = require("node:fs");
-	chmodSync(sessionFile, 0o000);
-	try {
-		const kids = await provider.getChildren(top[0]);
-		assert.ok(kids.length >= 2, "runs listed directly without turn folders");
-		assert.ok(kids.every((k) => k.contextValue === "piSubagentRun"), "flat run rows only");
-	} finally {
-		chmodSync(sessionFile, 0o644);
-	}
+	// Replace the session file with a directory at the same path so turn
+	// parsing fails but run files still read. chmod 000 cannot simulate
+	// unreadable here: Windows ACLs ignore POSIX modes and root ignores
+	// permission bits entirely.
+	const { rmSync: removeFile } = require("node:fs");
+	removeFile(sessionFile, { force: true });
+	mkdirSync(sessionFile);
+	const kids = await provider.getChildren(top[0]);
+	assert.ok(kids.length >= 2, "runs listed directly without turn folders");
+	assert.ok(kids.every((k) => k.contextValue === "piSubagentRun"), "flat run rows only");
 });

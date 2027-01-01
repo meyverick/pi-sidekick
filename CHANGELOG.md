@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, cancelling or timing out a pi command now terminates the whole process tree (`taskkill /T`) instead of leaving child processes orphaned.
+- Sessions that share a modification time now keep a stable order between refreshes instead of following read-completion order.
+
 ### Removed
 
 - **BREAKING**: Removed the "New Lead Session" and "Start as Lead" actions, the `pi-team` detection behind them, and the `lead` launch mode, as `pi-team` has been replaced by `pi-bolt-relay`. Use "New Relay Session" and "Start as Relay" instead. A terminal re-adopted after a window reload with the old `--lead` flag is now tracked as a plain session.

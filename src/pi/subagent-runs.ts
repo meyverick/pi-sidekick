@@ -100,7 +100,10 @@ export function findRunRoots(
 	} catch {
 		// Unreadable temp dir: fall through to the remaining sources.
 	}
-	if (process.platform === "darwin" && options.macTempRoot !== false) {
+	// An explicitly injected root is honoured on every platform (tests fixture
+	// a fake /var/folders on Windows/Linux); with no injection the sweep stays
+	// darwin-only, where GUI hosts lose TMPDIR.
+	if (options.macTempRoot !== false && (process.platform === "darwin" || options.macTempRoot !== undefined)) {
 		for (const root of findDarwinTempRoots(options.macTempRoot)) {
 			if (!roots.includes(root)) roots.push(root);
 		}
