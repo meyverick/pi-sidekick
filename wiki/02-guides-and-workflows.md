@@ -17,7 +17,7 @@ The Pi icon in the VS Code activity bar provides three views:
 - Lists recorded sessions for each open workspace folder, newest first.
 - Nests sessions linked via `parentSession` underneath their parent; orphaned children remain at the top with an orphan badge.
 - Clicking a parent session opens or focuses its VS Code terminal tab. Clicking a linked child opens a bounded (512 KiB tail) read-only transcript viewer without launching a terminal.
-- Use `+` to open a plain session. When `@meyverick/pi-bolt-relay` is installed, **New Relay Session** and context-menu **Start as Relay** launch `--relay`. When `@meyverick/pi-team` is installed, **New Lead Session** and **Start as Lead** launch `--lead`.
+- Use `+` to open a plain session. When `@meyverick/pi-bolt-relay` is installed, **New Relay Session** and context-menu **Start as Relay** launch `--relay`.
 - Each session file keeps a single live terminal: attempting to open an active session in a different mode focuses the existing tab and notifies you to close it first.
 - Right-clicking a session lets you rename, view read-only, or trash-delete it (cascading deepest-first across descendants; refused while any session in the tree is active).
 

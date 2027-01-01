@@ -10,7 +10,7 @@ Jumping between terminal tabs, hunting for past session transcripts, or wonderin
 
 ## What It Gives You
 
-- **Sessions tree**: lists every recorded session for your open workspace folders newest first, nests linked child and worker sessions under their parent, opens read-only transcript previews without launching terminals, and lets you start plain, Lead, or Pi-Bolt Relay sessions with one click.
+- **Sessions tree**: lists every recorded session for your open workspace folders newest first, nests linked child and worker sessions under their parent, opens read-only transcript previews without launching terminals, and lets you start plain or Pi-Bolt Relay sessions with one click.
 - **Pi Extensions manager**: shows installed packages by scope, applies Pi-Bolt package overlays automatically when running under Pi-Bolt, and lets you install, update, or remove packages right from the sidebar.
 - **Pi Config browser**: lists your Pi configuration directory folders-first so you can open settings and prompts in the editor without decoding or exposing secret files.
 - **Safe session lifecycle**: tracks which session each terminal currently has open (even across resumes, forks, and window reloads), prevents duplicate terminals or accidental deletion of active sessions, and checks for Pi or Pi-Bolt runtime updates automatically.
@@ -19,7 +19,7 @@ Jumping between terminal tabs, hunting for past session transcripts, or wonderin
 
 - [Pi Sidekick documentation](wiki/index.md) maps the full guide from installation to development and packaging.
 - [Getting started](wiki/01-getting-started.md) covers requirements, runtime discovery, and opening your first session.
-- [Guides and workflows](wiki/02-guides-and-workflows.md) explains the three sidebar views, Relay and Lead sessions, settings, tab titles, and keyboard shortcuts.
+- [Guides and workflows](wiki/02-guides-and-workflows.md) explains the three sidebar views, Relay sessions, settings, tab titles, and keyboard shortcuts.
 - [Architecture and internals](wiki/03-architecture-and-internals.md) details the read-only session bridge, terminal adoption, and update checking.
 - [Mastery and extension](wiki/04-mastery-and-extension.md) covers local development, testing, and VSIX packaging.
 

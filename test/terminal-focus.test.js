@@ -174,10 +174,10 @@ test("open without a session file always creates", async (t) => {
 
 test("the same mode focuses without a message", async (t) => {
 	const { state, manager } = setup(t);
-	await manager.open({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", lead: true });
-	assert.deepEqual(state.created[0].shellArgs.slice(0, 3), ["--session", "/s1.jsonl", "--lead"]);
+	await manager.open({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", mode: "relay" });
+	assert.deepEqual(state.created[0].shellArgs.slice(0, 3), ["--session", "/s1.jsonl", "--relay"]);
 	state.windowTerminals[0].showCalls.length = 0;
-	await manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", lead: true });
+	await manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", mode: "relay" });
 	assert.equal(state.created.length, 1, "no second terminal");
 	assert.deepEqual(state.windowTerminals[0].showCalls, [false], "the running terminal is focused");
 	assert.deepEqual(state.messages, [], "the same mode needs no explanation");
@@ -187,34 +187,64 @@ test("a different mode focuses the one terminal and explains why", async (t) => 
 	const { state, manager } = setup(t);
 	await manager.open({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl" });
 	state.windowTerminals[0].showCalls.length = 0;
-	await manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", lead: true });
+	await manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", mode: "relay" });
 	assert.equal(state.created.length, 1, "one session file keeps one terminal");
 	assert.deepEqual(state.windowTerminals[0].showCalls, [false], "the running terminal is focused");
 	assert.equal(state.messages.length, 1);
 	assert.match(state.messages[0], /already open as a plain session/);
+	assert.match(state.messages[0], /restart it as a relay session/);
 	assert.match(state.messages[0], /close its terminal/i);
 });
 
-test("two quick lead activations create one lead terminal", async (t) => {
+test("two quick relay activations create one relay terminal", async (t) => {
 	const delayed = { resolve: () => new Promise((resolve) => setTimeout(() => resolve("/fake/pi"), 20)) };
 	const { state, manager } = setup(t, delayed);
-	const first = manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", lead: true });
-	const second = manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", lead: true });
+	const first = manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", mode: "relay" });
+	const second = manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", mode: "relay" });
 	await Promise.all([first, second]);
 	assert.equal(state.created.length, 1, "in-flight opens are shared");
-	assert.ok(state.created[0].shellArgs.includes("--lead"));
+	assert.ok(state.created[0].shellArgs.includes("--relay"));
 	assert.deepEqual(state.messages, []);
 });
 
-test("a quick lead activation on an in-flight plain open explains the mode", async (t) => {
+test("a quick relay activation on an in-flight plain open explains the mode", async (t) => {
 	const delayed = { resolve: () => new Promise((resolve) => setTimeout(() => resolve("/fake/pi"), 20)) };
 	const { state, manager } = setup(t, delayed);
 	const plain = manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl" });
-	const lead = manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", lead: true });
-	await Promise.all([plain, lead]);
+	const relay = manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl", mode: "relay" });
+	await Promise.all([plain, relay]);
 	assert.equal(state.created.length, 1, "the second activation must not open a second terminal");
 	assert.equal(state.messages.length, 1, "the mode difference is explained");
 	assert.match(state.messages[0], /already open as a plain session/);
+});
+
+test("a terminal re-adopted with a legacy --lead arg is tracked as plain and focused by its session file", async (t) => {
+	const root = mkdtempSync(join(tmpdir(), "pi-focus-"));
+	const identityDir = join(root, "identity");
+	mkdirSync(identityDir, { recursive: true });
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+
+	const state = {};
+	const fake = createFakeVscode(state);
+	const legacy = {
+		creationOptions: { shellPath: "/fake/pi", shellArgs: ["--session", "/s1.jsonl", "--lead", "-e", "/fake/bridge.js"] },
+		exitStatus: undefined,
+		showCalls: [],
+		show(preserveFocus) {
+			legacy.showCalls.push(preserveFocus);
+		},
+		sendText: () => {},
+	};
+	state.windowTerminals.push(legacy);
+	const { SessionTerminalManager } = requireWithFake("../dist/terminal-manager.js", fake);
+	const manager = new SessionTerminalManager({ resolve: async () => "/fake/pi" }, identityDir, "/fake/bridge.js");
+	t.after(() => manager.dispose());
+
+	await manager.openOrFocus({ cwd: "/w", label: "s1", sessionFile: "/s1.jsonl" });
+	assert.equal(state.created.length, 0, "the re-adopted terminal is found by its session file");
+	assert.deepEqual(legacy.showCalls, [false], "the re-adopted terminal is focused");
+	assert.deepEqual(state.messages, [], "tracked as plain, so a plain open needs no explanation");
+	assert.equal(manager.isSessionOpen("/s1.jsonl"), true);
 });
 
 test("isPiShell recognizes pi, pi-bolt, and pi-bin across platforms", () => {

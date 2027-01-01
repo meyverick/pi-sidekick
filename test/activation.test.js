@@ -378,10 +378,8 @@ test("activate registers the views and commands from the manifest", async (t) =>
 			"pi.self.update",
 			"pi.session.delete",
 			"pi.session.new",
-			"pi.session.newLead",
 			"pi.session.newRelay",
 			"pi.session.open",
-			"pi.session.openLead",
 			"pi.session.openRelay",
 			"pi.session.rename",
 			"pi.session.view",
@@ -1024,7 +1022,7 @@ test("activation triggers an immediate update check when a Pi view is already vi
 	assert.equal(updates.checked, 1, "already-visible sidebar triggers update check on startup");
 });
 
-test("piBolt.packages overlay drives Extensions view, pi.teamInstalled, and pi.relayInstalled under pi-bolt", async (t) => {
+test("piBolt.packages overlay drives Extensions view and pi.relayInstalled under pi-bolt", async (t) => {
 	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
 	const { agent, agentSettings } = setup(t, { workspacePath });
 	writeFileSync(
@@ -1048,7 +1046,7 @@ test("piBolt.packages overlay drives Extensions view, pi.teamInstalled, and pi.r
 	const contextValues = (name) =>
 		state.executed.filter((entry) => entry.id === "setContext" && entry.args[0] === name).map((entry) => entry.args[1]);
 	await waitFor(() => contextValues("pi.relayInstalled").length >= 1);
-	assert.equal(contextValues("pi.teamInstalled").at(-1), false, "overlay excluded pi-team");
+	assert.deepEqual(contextValues("pi.teamInstalled"), [], "a leftover pi-team entry sets no lead context");
 	assert.equal(contextValues("pi.relayInstalled").at(-1), true, "overlay added pi-bolt-relay");
 
 	const extensionsProvider = state.views[1].options.treeDataProvider;
@@ -1130,7 +1128,7 @@ test("the extensions view reads the inventory once per refresh", async (t) => {	
 });
 
 
-test("the pi.teamInstalled context follows both settings files", async (t) => {
+test("the pi.relayInstalled context follows both settings files", async (t) => {
 	const workspacePath = mkdtempSync(join(tmpdir(), "pi-ws-"));
 	const { agent, agentSettings } = setup(t, { workspacePath });
 
@@ -1142,12 +1140,12 @@ test("the pi.teamInstalled context follows both settings files", async (t) => {
 	const extension = loadExtensionWith(fake);
 	activateFake(extension);
 
-	const teamContexts = () =>
+	const relayContexts = () =>
 		state.executed
-			.filter((entry) => entry.id === "setContext" && entry.args[0] === "pi.teamInstalled")
+			.filter((entry) => entry.id === "setContext" && entry.args[0] === "pi.relayInstalled")
 			.map((entry) => entry.args[1]);
-	await waitFor(() => teamContexts().length === 1);
-	assert.deepEqual(teamContexts(), [false], "neither settings file lists pi-team");
+	await waitFor(() => relayContexts().length === 1);
+	assert.deepEqual(relayContexts(), [false], "neither settings file lists pi-bolt-relay");
 
 	const settingsWatcher = (base) =>
 		state.watchers.find(
@@ -1158,22 +1156,31 @@ test("the pi.teamInstalled context follows both settings files", async (t) => {
 	assert.ok(globalWatcher, "the global settings file must be watched");
 	assert.ok(workspaceWatcher, "the workspace settings file must be watched");
 
+	writeFileSync(agentSettings, JSON.stringify({ packages: ["npm:@meyverick/pi-bolt-relay@0.1.0"] }));
+	globalWatcher.fireChange();
+	await waitFor(() => relayContexts().at(-1) === true);
+
 	writeFileSync(agentSettings, JSON.stringify({ packages: ["npm:@meyverick/pi-team@0.3.0"] }));
 	globalWatcher.fireChange();
-	await waitFor(() => teamContexts().at(-1) === true);
-
-	writeFileSync(agentSettings, JSON.stringify({ packages: ["npm:pi-mcp-adapter@1.2.3"] }));
-	globalWatcher.fireChange();
-	await waitFor(() => teamContexts().at(-1) === false);
+	await waitFor(() => relayContexts().at(-1) === false);
+	assert.equal(relayContexts().at(-1), false, "a leftover pi-team entry alone does not enable relay");
 
 	const workspaceSettings = join(workspacePath, ".pi", "settings.json");
-	writeFileSync(workspaceSettings, JSON.stringify({ packages: ["npm:@meyverick/pi-team"] }));
+	writeFileSync(workspaceSettings, JSON.stringify({ packages: ["npm:@meyverick/pi-bolt-relay"] }));
 	workspaceWatcher.fireChange();
-	await waitFor(() => teamContexts().at(-1) === true);
+	await waitFor(() => relayContexts().at(-1) === true);
 
 	writeFileSync(workspaceSettings, JSON.stringify({ packages: ["npm:local-tool"] }));
 	workspaceWatcher.fireChange();
-	await waitFor(() => teamContexts().at(-1) === false);
+	await waitFor(() => relayContexts().at(-1) === false);
+
+	assert.equal(
+		state.executed.some((entry) => entry.id === "setContext" && entry.args[0] === "pi.teamInstalled"),
+		false,
+		"no lead context is ever set",
+	);
+	assert.equal(state.commands.has("pi.session.newLead"), false);
+	assert.equal(state.commands.has("pi.session.openLead"), false);
 });
 
 test("folders sharing one session directory produce a single row", async (t) => {

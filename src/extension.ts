@@ -5,7 +5,6 @@ import { PiExecutableResolver } from "./pi/executable";
 import { getAgentDir, getGlobalSettingsPath, getWorkspaceSettingsPath } from "./pi/paths";
 import {
 	isPiBoltRelayInstalled,
-	isPiTeamInstalled,
 	listPackages,
 	readSettingsFile,
 	type PiRuntime,
@@ -132,16 +131,10 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			global: dirname(paths.globalSettings),
 			workspace: paths.workspaceSettings ? dirname(paths.workspaceSettings) : undefined,
 		};
-		const [teamInstalled, relayInstalled] = await Promise.all([
-			isPiTeamInstalled(entries, dirs),
-			isPiBoltRelayInstalled(entries, dirs),
-		]);
+		const relayInstalled = await isPiBoltRelayInstalled(entries, dirs);
 		// A slow read must not overwrite a newer answer.
 		if (request !== capabilityRequest) return;
-		await Promise.all([
-			vscode.commands.executeCommand("setContext", "pi.teamInstalled", teamInstalled),
-			vscode.commands.executeCommand("setContext", "pi.relayInstalled", relayInstalled),
-		]);
+		await vscode.commands.executeCommand("setContext", "pi.relayInstalled", relayInstalled);
 	};
 
 	const extensions = new ExtensionsTreeProvider(updates, loadEffectivePackages, () => {
@@ -252,17 +245,6 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 			}
 		}),
 
-		vscode.commands.registerCommand("pi.session.newLead", async () => {
-			const cwd = await pickWorkspaceFolder();
-			if (!cwd) return;
-			try {
-				await terminals.open({ cwd, label: "new lead session", mode: "lead" });
-				sessions.refresh();
-			} catch (error) {
-				void vscode.window.showErrorMessage(messageOf(error));
-			}
-		}),
-
 		vscode.commands.registerCommand("pi.session.newRelay", async () => {
 			const cwd = await pickWorkspaceFolder();
 			if (!cwd) return;
@@ -283,26 +265,6 @@ export function activate(context: vscode.ExtensionContext, options?: ActivationO
 						label: argument.label,
 						sessionFile: argument.filePath,
 						mode: "plain",
-					});
-					sessions.refresh();
-				} catch (error) {
-					void vscode.window.showErrorMessage(messageOf(error));
-				}
-			},
-		),
-
-		vscode.commands.registerCommand(
-			"pi.session.openLead",
-			// A context-menu click passes the tree item itself; other callers pass the plain shape.
-			async (argument: SessionItem | { filePath: string; label: string; cwd: string } | undefined) => {
-				try {
-					const target = sessionTargetOf(argument);
-					if (!target) return;
-					await terminals.openOrFocus({
-						cwd: target.cwd,
-						label: target.label,
-						sessionFile: target.filePath,
-						mode: "lead",
 					});
 					sessions.refresh();
 				} catch (error) {

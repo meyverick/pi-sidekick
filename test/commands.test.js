@@ -39,13 +39,12 @@ test("session arguments carry the absolute file when resuming", () => {
 	assert.deepEqual(sessionArgs(), []);
 });
 
-test("lead and relay flags are appended after the session file, or alone for a new session", () => {
-	assert.deepEqual(sessionArgs("/tmp/a.jsonl", { lead: true }), ["--session", "/tmp/a.jsonl", "--lead"]);
-	assert.deepEqual(sessionArgs(undefined, { lead: true }), ["--lead"]);
-	assert.deepEqual(sessionArgs("/tmp/a.jsonl", { lead: false }), ["--session", "/tmp/a.jsonl"]);
+test("relay flag is appended after the session file, or alone for a new session", () => {
 	assert.deepEqual(sessionArgs("/tmp/a.jsonl", { mode: "relay" }), ["--session", "/tmp/a.jsonl", "--relay"]);
 	assert.deepEqual(sessionArgs(undefined, { mode: "relay" }), ["--relay"]);
 	assert.deepEqual(sessionArgs("/tmp/a.jsonl", { mode: "plain" }), ["--session", "/tmp/a.jsonl"]);
+	assert.deepEqual(sessionArgs("/tmp/a.jsonl"), ["--session", "/tmp/a.jsonl"]);
+	assert.deepEqual(sessionArgs(undefined, { mode: "plain" }), []);
 });
 
 test("install adds -l only for the workspace scope", () => {

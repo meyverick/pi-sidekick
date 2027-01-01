@@ -106,7 +106,6 @@ export function npmPackageName(source: string): string | undefined {
 	return name.length > 0 ? name : undefined;
 }
 
-const PI_TEAM_PACKAGE = "@meyverick/pi-team";
 const PI_BOLT_RELAY_PACKAGE = "@meyverick/pi-bolt-relay";
 const LOCAL_SOURCE = /^([./~]|[A-Za-z]:[\\/])/;
 
@@ -208,17 +207,6 @@ async function isNamedPackageInstalled(
 		}
 	}
 	return false;
-}
-
-/**
- * Whether pi-team is installed: an npm source naming the package, or a local
- * path whose package.json names it. Reads are best effort and fail closed.
- */
-export function isPiTeamInstalled(
-	entries: readonly PiPackageEntry[],
-	dirs: PackageSettingsDirs,
-): Promise<boolean> {
-	return isNamedPackageInstalled(entries, dirs, PI_TEAM_PACKAGE);
 }
 
 /**

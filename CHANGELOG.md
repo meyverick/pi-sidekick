@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- **BREAKING**: Removed the "New Lead Session" and "Start as Lead" actions, the `pi-team` detection behind them, and the `lead` launch mode, as `pi-team` has been replaced by `pi-bolt-relay`. Use "New Relay Session" and "Start as Relay" instead. A terminal re-adopted after a window reload with the old `--lead` flag is now tracked as a plain session.
+
 ## [0.4.0] - 2026-12-26
 
 ### Added

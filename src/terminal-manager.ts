@@ -10,9 +10,7 @@ export interface OpenSessionInput {
 	label: string;
 	/** Absolute path of the session file to resume; omit to start a new session. */
 	sessionFile?: string;
-	/** Start the session as a pi-team lead coordinator (`--lead`). */
-	lead?: boolean;
-	/** Launch mode (`plain`, `lead`, or `relay`); takes precedence over `lead`. */
+	/** Launch mode (`plain` or `relay`). */
 	mode?: SessionLaunchMode;
 }
 
@@ -22,14 +20,14 @@ function sessionFileFrom(args: readonly string[]): string | undefined {
 }
 
 function launchModeFromArgs(args: readonly string[] | undefined): SessionLaunchMode {
-	if (!args) return "plain";
-	if (args.includes("--relay")) return "relay";
-	if (args.includes("--lead")) return "lead";
+	// Older terminals may carry flags this version no longer offers; anything
+	// that is not a relay launch is tracked as a plain session.
+	if (args?.includes("--relay")) return "relay";
 	return "plain";
 }
 
 function requestedModeOf(input: OpenSessionInput): SessionLaunchMode {
-	return input.mode ?? (input.lead ? "lead" : "plain");
+	return input.mode ?? "plain";
 }
 
 const PI_SHELL_NAMES = new Set(["pi", "pi-bolt", "pi-bin"]);

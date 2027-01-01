@@ -329,7 +329,7 @@ const KILL_GRACE_MS = 2_000;
 
 function signalTree(child: ChildProcess, pid: number, signal: NodeJS.Signals): void {
 	try {
-		// The child leads its own group (detached), so the signal reaches npm too.
+		// The child starts its own group (detached), so the signal reaches npm too.
 		if (process.platform === "win32") child.kill(signal);
 		else process.kill(-pid, signal);
 	} catch {

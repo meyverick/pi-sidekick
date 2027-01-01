@@ -5,7 +5,7 @@ import type { PiScope } from "./settings";
  * but no scope flag; only `remove` and `install` take `-l`.
  */
 
-export type SessionLaunchMode = "plain" | "lead" | "relay";
+export type SessionLaunchMode = "plain" | "relay";
 
 export function updateArgs(source: string): string[] {
 	return ["update", source];
@@ -41,11 +41,9 @@ export function normalizeInstallSource(raw: string): string | undefined {
 
 export function sessionArgs(
 	sessionFile?: string,
-	options: { lead?: boolean; mode?: SessionLaunchMode } = {},
+	options: { mode?: SessionLaunchMode } = {},
 ): string[] {
 	const args = sessionFile ? ["--session", sessionFile] : [];
-	const mode: SessionLaunchMode = options.mode ?? (options.lead ? "lead" : "plain");
-	if (mode === "lead") args.push("--lead");
-	else if (mode === "relay") args.push("--relay");
+	if (options.mode === "relay") args.push("--relay");
 	return args;
 }

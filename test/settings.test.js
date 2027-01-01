@@ -7,7 +7,6 @@ const { join } = require("node:path");
 const {
 	applyPiBoltPackageOverlay,
 	isPiBoltRelayInstalled,
-	isPiTeamInstalled,
 	listPackages,
 	npmPackageName,
 	packageVersion,
@@ -126,54 +125,6 @@ function entry(source, scope = "global") {
 	return { source, scope, kind: "package" };
 }
 
-test("pi-team is detected from an npm source in either scope", async () => {
-	const dirs = { global: tmpdir(), workspace: tmpdir() };
-	assert.equal(await isPiTeamInstalled([entry("npm:@meyverick/pi-team@0.3.0")], dirs), true);
-	assert.equal(await isPiTeamInstalled([entry("npm:@meyverick/pi-team", "workspace")], dirs), true);
-});
-
-test("pi-team is detected from a local path resolved against its settings folder", async () => {
-	const { dir, cleanup } = tempDir();
-	try {
-		mkdirSync(join(dir, "team"));
-		writeFileSync(join(dir, "team", "package.json"), JSON.stringify({ name: "@meyverick/pi-team" }));
-		const dirs = { global: join(dir, "global-home"), workspace: dir };
-		assert.equal(await isPiTeamInstalled([entry("./team", "workspace")], dirs), true, "resolved against the workspace settings folder");
-		assert.equal(await isPiTeamInstalled([entry("./team")], dirs), false, "the global entry resolves against the global folder");
-	} finally {
-		cleanup();
-	}
-});
-
-test("a local package with another name is not pi-team", async () => {
-	const { dir, cleanup } = tempDir();
-	try {
-		mkdirSync(join(dir, "tool"));
-		writeFileSync(join(dir, "tool", "package.json"), JSON.stringify({ name: "pi-something-else" }));
-		assert.equal(await isPiTeamInstalled([entry("./tool")], { global: dir }), false);
-	} finally {
-		cleanup();
-	}
-});
-
-test("no pi-team entry means not installed", async () => {
-	assert.equal(await isPiTeamInstalled([], { global: tmpdir() }), false);
-	assert.equal(await isPiTeamInstalled([entry("npm:pi-mcp-adapter")], { global: tmpdir() }), false);
-	assert.equal(await isPiTeamInstalled([entry("git:github.com/user/repo")], { global: tmpdir() }), false);
-});
-
-test("an unreadable local package fails closed", async () => {
-	const { dir, cleanup } = tempDir();
-	try {
-		assert.equal(await isPiTeamInstalled([entry("./missing")], { global: dir }), false);
-		mkdirSync(join(dir, "broken"));
-		writeFileSync(join(dir, "broken", "package.json"), "{ not json");
-		assert.equal(await isPiTeamInstalled([entry("./broken")], { global: dir }), false);
-	} finally {
-		cleanup();
-	}
-});
-
 test("reads sidekick.executable and piBolt.packages including object sources", async () => {
 	const { dir, cleanup } = tempDir();
 	try {
@@ -215,18 +166,17 @@ test("listPackages applies piBolt.packages only under pi-bolt runtime", async ()
 	const { dir, cleanup } = tempDir();
 	try {
 		const globalSettings = writeSettings(dir, "global.json", {
-			packages: ["npm:shared@1.0.0", "npm:@meyverick/pi-team@0.6.0"],
+			packages: ["npm:shared@1.0.0", "npm:legacy-tool@0.6.0"],
 			piBolt: {
-				packages: ["-npm:@meyverick/pi-team", "npm:shared@2.0.0", "npm:@meyverick/pi-bolt-relay@0.1.0"],
+				packages: ["-npm:legacy-tool", "npm:shared@2.0.0", "npm:@meyverick/pi-bolt-relay@0.1.0"],
 			},
 		});
 
 		const stockEntries = await listPackages({ globalSettings, runtime: "pi" });
 		assert.deepEqual(
 			stockEntries.map((item) => item.source),
-			["npm:shared@1.0.0", "npm:@meyverick/pi-team@0.6.0"],
+			["npm:shared@1.0.0", "npm:legacy-tool@0.6.0"],
 		);
-		assert.equal(await isPiTeamInstalled(stockEntries, { global: dir }), true);
 		assert.equal(await isPiBoltRelayInstalled(stockEntries, { global: dir }), false);
 
 		const boltEntries = await listPackages({ globalSettings, runtime: "pi-bolt" });
@@ -234,24 +184,35 @@ test("listPackages applies piBolt.packages only under pi-bolt runtime", async ()
 			boltEntries.map((item) => item.source),
 			["npm:shared@2.0.0", "npm:@meyverick/pi-bolt-relay@0.1.0"],
 		);
-		assert.equal(await isPiTeamInstalled(boltEntries, { global: dir }), false);
 		assert.equal(await isPiBoltRelayInstalled(boltEntries, { global: dir }), true);
 	} finally {
 		cleanup();
 	}
 });
 
-test("pi-bolt-relay is detected from both npm and local path sources", async () => {
+test("pi-bolt-relay is detected from npm and local sources in either scope, and fails closed", async () => {
 	const { dir, cleanup } = tempDir();
 	try {
-		assert.equal(
-			await isPiBoltRelayInstalled([entry("npm:@meyverick/pi-bolt-relay@0.1.0")], { global: dir }),
-			true,
-		);
+		const dirs = { global: dir, workspace: dir };
+		assert.equal(await isPiBoltRelayInstalled([entry("npm:@meyverick/pi-bolt-relay@0.1.0")], dirs), true);
+		assert.equal(await isPiBoltRelayInstalled([entry("npm:@meyverick/pi-bolt-relay", "workspace")], dirs), true);
 		mkdirSync(join(dir, "relay"));
 		writeFileSync(join(dir, "relay", "package.json"), JSON.stringify({ name: "@meyverick/pi-bolt-relay" }));
-		assert.equal(await isPiBoltRelayInstalled([entry("./relay")], { global: dir }), true);
+		assert.equal(await isPiBoltRelayInstalled([entry("./relay", "workspace")], dirs), true, "resolved against the workspace settings folder");
+		assert.equal(
+			await isPiBoltRelayInstalled([entry("./relay")], { global: join(dir, "global-home"), workspace: dir }),
+			false,
+			"the global entry resolves against the global folder",
+		);
+		mkdirSync(join(dir, "tool"));
+		writeFileSync(join(dir, "tool", "package.json"), JSON.stringify({ name: "pi-something-else" }));
+		assert.equal(await isPiBoltRelayInstalled([entry("./tool")], { global: dir }), false, "a local package with another name is not relay");
 		assert.equal(await isPiBoltRelayInstalled([entry("npm:something-else")], { global: dir }), false);
+		assert.equal(await isPiBoltRelayInstalled([], { global: dir }), false);
+		assert.equal(await isPiBoltRelayInstalled([entry("./missing")], { global: dir }), false, "an unreadable local package fails closed");
+		mkdirSync(join(dir, "broken"));
+		writeFileSync(join(dir, "broken", "package.json"), "{ not json");
+		assert.equal(await isPiBoltRelayInstalled([entry("./broken")], { global: dir }), false);
 	} finally {
 		cleanup();
 	}
